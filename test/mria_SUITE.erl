@@ -1486,8 +1486,8 @@ t_join_each_other_simultaneously(_) ->
               { {response, ok}
               , {response, ok}
               },
-              { erpc:wait_response(Key1, 15_000)
-              , erpc:wait_response(Key2, 15_000)
+              { erpc:wait_response(Key1, 30_000)
+              , erpc:wait_response(Key2, 30_000)
               }),
            mria_ct:wait_quorum(Nodes),
            %% Verify that they created a cluster:

@@ -8,12 +8,13 @@
 
 -spec do_join(node(), term()) -> ok | {error, _}.
 do_join(Node, Intent) ->
+    SleepInterval = 100 + rand:uniform(100),
     case classy:join_node(Node, Intent) of
         {error, retry_later} ->
-            timer:sleep(100),
+            timer:sleep(SleepInterval),
             do_join(Node, Intent);
         {error, node_is_joining_other} ->
-            timer:sleep(100),
+            timer:sleep(SleepInterval),
             do_join(Node, Intent);
         Other ->
             Other
