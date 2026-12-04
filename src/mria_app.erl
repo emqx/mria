@@ -24,7 +24,8 @@
 
 %% Classy hooks
 -export([ on_run_level/2
-        , pre_join/4
+        , hello_custom_data/0
+        , pre_join/5
         , on_post_join/4
         , on_kick_decided/3
         , enrich_site_info/1
@@ -92,26 +93,29 @@ on_run_level(_, _) ->
 on_prep_stop(_Reason) ->
     mria_status:prep_restart().
 
+-spec hello_custom_data() -> #{mria_role => mria_rlog:role()}.
+hello_custom_data() ->
+    case mria_cluster:maybe_role() of
+        {ok, Role} ->
+            #{mria_role => Role};
+        undefined ->
+            #{}
+    end.
+
 %% Note: this hook runs before the join is committed, so it must be
 %% pure, i.e. it should not have any side effects, since it can be
 %% aborted.
--spec pre_join(classy:cluster_id(), classy:site(), node(), term()) -> ok | {error, _}.
-pre_join(_Cluster, _RemoteSite, Node, _Intent) when is_atom(Node) ->
-    %% Note: the remote node is guaranteed to be alive at this point,
-    %% because the handshake has already been completed by the caller.
-    %% Check the role using the remote's static configuration: mria app
-    %% may not be running on the remote node while it is still
-    %% converging after its own join:
-    try mria_rlog:role(Node) of
-        core ->
+-spec pre_join(classy:cluster_id(), classy:site(), node(), classy:join_intent(), classy:hello()) -> ok | {error, _}.
+pre_join(_Cluster, _RemoteSite, Node, _Intent, Hello) when is_atom(Node) ->
+    case Hello of
+        #{mria_role := core} ->
             ok;
-        replicant ->
-            {error, {cannot_join_to_replicant, Node}}
-    catch
-        _:_ ->
-            {error, {node_down, Node}}
+        #{mria_role := replicant} ->
+            {error, {cannot_join_to_replicant, Node}};
+        _ ->
+            {error, {not_a_running_mria_node, Node}}
     end;
-pre_join(_, _, Node, _) ->
+pre_join(_, _, Node, _, _) ->
     {error, {bad_node, Node}}.
 
 %% The purpose of this hook is to maintain classy join lock on the
@@ -205,7 +209,8 @@ setup_classy() ->
       %% Info:
     , classy:enrich_site_info(fun ?MODULE:enrich_site_info/1, -Prio)
       %% Clustering:
-    , classy:pre_join(fun ?MODULE:pre_join/4, Prio)
+    , classy:hello_custom_data(fun ?MODULE:hello_custom_data/0, Prio)
+    , classy:pre_join(fun ?MODULE:pre_join/5, Prio)
     , classy:post_join(fun ?MODULE:on_post_join/4, #{prio => Prio, timeout => infinity})
     , classy:on_kick_decided(fun ?MODULE:on_kick_decided/3, Prio)
     , classy:on_membership_change(fun ?MODULE:on_membership_change/4, Prio)
