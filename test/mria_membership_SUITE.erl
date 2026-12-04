@@ -341,6 +341,7 @@ test_core_ping_pong(PingOrPong) ->
                 ok
             end
             || N <- Cores],
+           ct:sleep(1000),
            ok
        end,
        [ fun ?MODULE:assert_replicants_inserted/1
