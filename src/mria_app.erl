@@ -25,6 +25,7 @@
 %% Classy hooks
 -export([ on_run_level/2
         , hello_custom_data/0
+        , fallback_hello_custom_data/1
         , pre_join/5
         , on_post_join/4
         , on_kick_decided/3
@@ -100,6 +101,18 @@ hello_custom_data() ->
             #{mria_role => Role};
         undefined ->
             #{}
+    end.
+
+-spec fallback_hello_custom_data(node()) -> {ok, #{mria_role => mria_rlog:role()}}.
+fallback_hello_custom_data(Node) ->
+    try mria_rlog:role(Node) of
+        core ->
+            {ok, #{mria_role => core}};
+        replicant ->
+            {ok, #{mria_role => replicant}}
+    catch
+        EC:Err ->
+            {error, {failed_to_get_remote_role, EC, Err}}
     end.
 
 %% Note: this hook runs before the join is committed, so it must be
@@ -210,6 +223,7 @@ setup_classy() ->
     , classy:enrich_site_info(fun ?MODULE:enrich_site_info/1, -Prio)
       %% Clustering:
     , classy:hello_custom_data(fun ?MODULE:hello_custom_data/0, Prio)
+    , classy:fallback_hello_custom_data(fun ?MODULE:fallback_hello_custom_data/1, Prio)
     , classy:pre_join(fun ?MODULE:pre_join/5, Prio)
     , classy:post_join(fun ?MODULE:on_post_join/4, #{prio => Prio, timeout => infinity})
     , classy:on_kick_decided(fun ?MODULE:on_kick_decided/3, Prio)
