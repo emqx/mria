@@ -499,6 +499,13 @@ get_internals() ->
 
 -spec schema_cookie() -> {ok, {tuple(), node()}} | undefined | {error, _}.
 schema_cookie() ->
+    schema_cookie(50).
+
+%%--------------------------------------------------------------------
+%% Internal functions
+%%--------------------------------------------------------------------
+
+schema_cookie(Retries) ->
     case mnesia:system_info(is_running) of
         yes ->
             {ok, mnesia:table_info(schema, cookie)};
@@ -517,12 +524,13 @@ schema_cookie() ->
                     undefined;
                 Err ->
                     Err
-            end
+            end;
+        starting when Retries > 0 ->
+            timer:sleep(100),
+            schema_cookie(Retries - 1);
+        starting ->
+            {error, timeout_waiting_for_start}
     end.
-
-%%--------------------------------------------------------------------
-%% Internal functions
-%%--------------------------------------------------------------------
 
 -doc """
 Try to recover from the situation when Mnesia directory has been nuked.
