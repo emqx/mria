@@ -1584,7 +1584,8 @@ t_merge_table_schema(_) ->
                                         [ {storage, ram_copies}
                                         , {type, set}
                                         , {merge_table, true}
-                                        , {node_pattern, {'_', '$1'}}
+                                        , {node_pattern, #{match => {'_', '$1', '_'},
+                                                           owner => {element, {tuple_size, '$1'}, '$1'}}}
                                         , {rlog_shard, MergeShard}
                                         ]))),
            %% Try to add a regular table to a merge shard, it should fail:
@@ -1640,6 +1641,17 @@ t_merge_table_schema(_) ->
                Pattern <- [ {'_', '_'}               %% No node variable
                           , {'_', '$1', {'_', '$1'}} %% More than one node variable
                           , {'_', [['$1']], {{'_', {'$1'}, '_'}}}
+                          , #{match => {'_', '$1'}} %% Missing owner
+                          , #{owner => {node, '$1'}} %% Missing match
+                          , [] %% No clauses
+                            %% Second clause lacks an owner:
+                          , [{'_', '$1'}, #{match => {'_', '$1'}}]
+                             %% Three '$1' occurrences in the head:
+                          , #{match => {'_', {'$1', '$1'}, '$1'}, owner => {node, '$1'}}
+                             %% '$2' is unbound:
+                          , #{match => {'_', '$1'}, owner => {node, '$2'}}
+                            %% Owner never references '$1':
+                          , #{match => {'_', '$1'}, owner => {node}}
                           ]],
            %% Verify schema cache in persistent term:
            mria_mnesia_test_util:wait_tables(
@@ -2259,6 +2271,68 @@ t_merge_table_autoclean(_) ->
                #{on => N})
             || N <- [N1, N3]],
            ok
+       after
+           ok = mria_ct:teardown_cluster(Cluster)
+       end,
+       []).
+
+%% This testcase verifies that writes, bootstrap and disconnect cleanup use the PID's node as the record owner.
+t_merge_table_pid_owner(_) ->
+    Cluster = [CoreSpec, ReplicantSpec] = mria_ct:cluster([core, replicant], mria_mnesia_test_util:common_env()),
+    Tab = ?FUNCTION_NAME,
+    Shard = pid_owner_shard,
+    ?check_trace(
+       #{timetrap => 30_000},
+       try
+           [Core] = mria_ct:start_cluster(mria, [CoreSpec]),
+           ok = ?ON(Core, mria:create_table(Tab, [ {rlog_shard, Shard}
+                                                 , {merge_table, true}
+                                                 , {node_pattern, #{ match => {Tab, '_', '$1'}
+                                                                   , owner => {node, '$1'}}}
+                                                 , {auto_clean, true}
+                                                 ])),
+           ok = mria_mnesia_test_util:wait_tables([Tab], [Core]),
+           %% Core accepts its own PID:
+           RecCore = {Tab, core, ?ON(Core, whereis(init))},
+           ok = ?ON(Core, mria:dirty_write(RecCore)),
+           %% Core rejects a foreign PID:
+           ForeignPid = self(),
+           ?assertMatch({aborted, {merge_table_violation, _}},
+                        ?ON(Core, mria:transaction(Shard, fun() ->
+                            mnesia:write({Tab, foreign, ForeignPid})
+                        end))),
+           %% Node name in the PID field is rejected:
+           ?assertError({'EXIT', {{bad_record_node, Tab, _}, _}},
+                        ?ON(Core, mria:dirty_write({Tab, bad_row, Core}))),
+
+           [Replicant] = mria_ct:start_cluster(mria, [ReplicantSpec]),
+           ok = mria_mnesia_test_util:wait_tables([Tab], [Replicant]),
+           %% Wait until the replicant reports the core as ready:
+           ?block_until(#{ ?snk_kind := mria_upstream_status
+                         , shard := Shard
+                         , upstream := Core
+                         , status := {ready, _}
+                         , ?snk_meta := #{node := Replicant}
+                         }),
+           %% Verify that bootstrap copied the core-owned row:
+           ?assertEqual([RecCore], dump_table(Tab, Replicant)),
+           %% Wait until the core reports the replicant as ready:
+           ?block_until(#{ ?snk_kind := mria_upstream_status
+                         , shard := Shard
+                         , upstream := Replicant
+                         , status := {ready, _}
+                         , ?snk_meta := #{node := Core}
+                         }),
+           %% Verify that the replicant record reaches the core:
+           RecReplicant = {Tab, replicant, ?ON(Replicant, whereis(init))},
+           ok = ?ON(Replicant, mria:dirty_write(RecReplicant)),
+           ct:sleep(100),
+           ?assertEqual([RecReplicant], ?ON(Core, mnesia:dirty_read(Tab, replicant))),
+           %% Verify that cleanup removes only the stopped replicant record:
+           mria_ct:stop_slave(Replicant),
+           ct:sleep(100),
+           ?assertEqual([], ?ON(Core, mnesia:dirty_read(Tab, replicant))),
+           ?assertEqual([RecCore], dump_table(Tab, Core))
        after
            ok = mria_ct:teardown_cluster(Cluster)
        end,

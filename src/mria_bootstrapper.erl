@@ -264,7 +264,8 @@ iter_start(Subscriber, Table, BatchSize) ->
     InitChunk = case IsMerge of
                     true ->
                         {ok, NodePattern} = mria_schema:get_merged_table_node_pattern(Table),
-                        MS = [{I, [{'==', '$1', node()}], ['$_']} || I <- NodePattern],
+                        MS = [{Head, [{'==', Operand, node()}], ['$_']}
+                              || #{match := Head, owner := Operand} <- NodePattern],
                         ets:select(Table, MS, BatchSize);
                     false ->
                         mnesia_lib:db_init_chunk(Storage, Table, BatchSize)
