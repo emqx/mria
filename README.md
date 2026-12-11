@@ -64,7 +64,7 @@ mria:create_table(my_merged, [ {type, ordered_set}
 
 1. All tables in the shard must have `merge_table` property = `true`.
 2. `node_pattern` property is mandatory.
-   Its value must be an ets match pattern with one free variable: `'$1'`.
+   A tuple value must be an ets match pattern with one free variable: `'$1'`.
    Mria verifies that this value is set to `node()` for each record.
 
    It is possible to specify multiple match clauses in a list, for example:
@@ -73,6 +73,17 @@ mria:create_table(my_merged, [ {type, ordered_set}
                   , #my_record{key = {'_', '$1'}, _ = '_'}
                   ]}
    ```
+
+   It's also possible to specify `node_pattern` as `#{match => Head, owner => Expr}`, where _match head_ is a tuple that follows the same conventions as above, while _owner_ uses match-spec guard syntax to derive the owner node from the bound value and references `'$1'` at least once.
+   For example, a PID can identify its owner node:
+   ```erlang
+   {node_pattern, #{ match => #my_record{pid = '$1', _ = '_'}
+                   , owner => {node, '$1'}}}
+   ```
+
+   Tuple patterns and maps can be mixed in a nonempty list.
+   Every matching clause must identify the same owner for a record on every peer.
+
 3. `auto_clean` is an optional property that allows a downstream node to clean all records owned by an upstream node when the latter disconnects.
 
 Unlike regular tables,
@@ -84,6 +95,8 @@ Records from remote nodes are read-only.
 ### Limitations
 
 - Only `ram_copies` storage is currently supported.
+
+- Use the map form of `node_pattern` only after every cluster member supports it.
 
 - Importing of data from remote nodes is always done using dirty operations.
   `mria:transaction` and `mria:ro_transaction` interfaces do not guarantee atomicity when reading data from the remote nodes.

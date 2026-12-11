@@ -70,7 +70,7 @@
 
 -opaque subscription() :: pid().
 
--type node_pattern() :: [tuple(), ...].
+-type node_pattern() :: [#{match := tuple(), owner := term()}, ...].
 
 -define(SERVER, ?MODULE).
 
@@ -363,44 +363,23 @@ add_entry(Entry) ->
               end
       end).
 
-verify_merge_table(#?schema{mnesia_table = Table, shard = Shard, config = Conf, storage = Storage} = Entry) ->
-    case {proplists:get_value(merge_table, Conf, false),
-          entry_get_node_pattern(Entry),
+verify_merge_table(#?schema{mnesia_table = Table, shard = Shard, storage = Storage} = Entry) ->
+    case {entry_is_merge_table(Entry),
           is_merge_shard_trans(Shard)} of
-        {true, undefined, _} ->
-            mnesia:abort(#{ reason => node_pattern_required
-                          , table => Table
-                          , merge_table => true
-                          });
-        {false, {ok, NodePattern}, _} ->
-            mnesia:abort(#{ reason => unexpected_node_pattern
-                          , table => Table
-                          , node_pattern => NodePattern
-                          });
-        {true, _, _} when Storage =/= ram_copies ->
+        {true, _} when Storage =/= ram_copies ->
             mnesia:abort(#{ reason => incompatible_options
                           , table => Table
                           , merge_table => true
                           , storage => Storage
                           });
-        {MergeTab, _, MergeShard} when is_boolean(MergeShard),
-                                       MergeTab =/= MergeShard ->
+        {MergeTab, MergeShard} when is_boolean(MergeShard),
+                                    MergeTab =/= MergeShard ->
             mnesia:abort(#{ reason => incompatible_shard
                           , shard => Shard
                           , table => Table
                           , merge_table => MergeTab
                           , merge_shard => MergeShard
                           });
-        {true, {ok, Pattern}, true} ->
-            case check_node_pattern(Pattern) of
-                true ->
-                    ok;
-                false ->
-                    mnesia:abort(#{ reason => invalid_node_pattern
-                                  , table => Table
-                                  , node_pattern => Pattern
-                                  })
-            end;
         _ ->
             ok
     end.
@@ -424,11 +403,38 @@ make_entry(Table, TabDef) ->
                      , table => Table
                      }};
         {Shard, _} ->
-            {ok, #?schema{ mnesia_table = Table
-                         , shard        = Shard
-                         , storage      = Storage
-                         , config       = Options
-                         }}
+            Entry = #?schema{ mnesia_table = Table
+                            , shard        = Shard
+                            , storage      = Storage
+                            , config       = Options
+                            },
+            validate_entry(Entry)
+    end.
+
+validate_entry(#?schema{mnesia_table = Table} = Entry) ->
+    case {entry_is_merge_table(Entry),
+          entry_get_node_pattern(Entry)} of
+        {true, undefined} ->
+            {error, #{ reason => node_pattern_required
+                     , table => Table
+                     , merge_table => true
+                     }};
+        {_, undefined} ->
+            {ok, Entry};
+        {false, {ok, Value}} ->
+            {error, #{ reason => unexpected_node_pattern
+                     , table => Table
+                     , node_pattern => Value
+                     }};
+        {true, {ok, Clauses}} ->
+            case check_node_pattern(Table, Clauses) of
+                true -> {ok, Entry};
+                false ->
+                    {error, #{ reason => invalid_node_pattern
+                             , table => Table
+                             , node_pattern => Clauses
+                             }}
+            end
     end.
 
 %%%%% Mnesia schema initialization at the startup
@@ -559,11 +565,8 @@ update_persistent_term(#s{specs = Specs}) ->
 
 -spec create_shard_check_spec(mria:table(), node_pattern()) -> ets:compiled_match_spec().
 create_shard_check_spec(_Table, NodePattern) ->
-    MS = [{ I
-          , [{'=:=', '$1', node()}]
-          , [true]
-          }
-          || I <- NodePattern],
+    MS = [{Head, [{'=:=', Operand, node()}], [true]}
+          || #{match := Head, owner := Operand} <- NodePattern],
     ets:match_spec_compile(MS).
 
 entry_is_merge_table(#?schema{config = Conf}) ->
@@ -572,29 +575,43 @@ entry_is_merge_table(#?schema{config = Conf}) ->
 -spec entry_get_node_pattern(#?schema{}) -> {ok, node_pattern()} | undefined.
 entry_get_node_pattern(#?schema{config = Conf}) ->
     case proplists:lookup(node_pattern, Conf) of
-        {node_pattern, Pat} when is_tuple(Pat) ->
-            {ok, [Pat]};
-        {node_pattern, [_ | _] = Pat}  ->
-            {ok, Pat};
+        {node_pattern, Pat} when is_tuple(Pat); is_map(Pat) ->
+            {ok, [mk_node_pattern_clause(Pat)]};
+        {node_pattern, Pat} when is_list(Pat) ->
+            {ok, [mk_node_pattern_clause(P) || P <- Pat]};
         none ->
             undefined
     end.
 
-check_node_pattern(Patterns) ->
-    lists:all(fun is_node_pattern/1, Patterns).
+mk_node_pattern_clause(Head) when is_tuple(Head) ->
+    #{match => Head, owner => '$1'};
+mk_node_pattern_clause(Pat) when is_map(Pat) ->
+    Pat.
 
-is_node_pattern('$1') ->
-    true;
-is_node_pattern(T) when is_tuple(T) ->
-    is_node_pattern(tuple_to_list(T));
-is_node_pattern(L) when is_list(L) ->
-    case [1 || I <- L, is_node_pattern(I)] of
-        [_] ->
-            true;
-        _ ->
-            %% Having more than one '$1' in the match pattern in not
-            %% allowed.
-            false
-    end;
-is_node_pattern(_) ->
+check_node_pattern(Table, NodePattern) ->
+    maybe
+        true ?= lists:all(fun check_node_pattern_clause/1, NodePattern),
+        try create_shard_check_spec(Table, NodePattern) of
+            _ -> true
+        catch
+            error:badarg -> false
+        end
+    end.
+
+check_node_pattern_clause(#{match := Head, owner := Owner}) when is_tuple(Head) ->
+    %% NOTE
+    %% Owner check is imprecise: counts `$1' inside `{const, ...}' and skips map keys.
+    node_var_count(Head) =:= 1 andalso node_var_count(Owner) > 0;
+check_node_pattern_clause(_) ->
     false.
+
+node_var_count('$1') ->
+    1;
+node_var_count(Tuple) when is_tuple(Tuple) ->
+    node_var_count(tuple_to_list(Tuple));
+node_var_count(Map) when is_map(Map) ->
+    node_var_count(maps:values(Map));
+node_var_count([Head | Tail]) ->
+    node_var_count(Head) + node_var_count(Tail);
+node_var_count(_) ->
+    0.
