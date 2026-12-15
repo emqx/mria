@@ -1585,7 +1585,8 @@ t_merge_table_schema(_) ->
                                         , {type, set}
                                         , {merge_table, true}
                                         , {node_pattern, #{match => {'_', '$1', '_'},
-                                                           owner => {element, {tuple_size, '$1'}, '$1'}}}
+                                                           owner => {element, {tuple_size, '$1'}, '$1'}
+                                                           }}
                                         , {rlog_shard, MergeShard}
                                         ]))),
            %% Try to add a regular table to a merge shard, it should fail:
@@ -2288,7 +2289,8 @@ t_merge_table_pid_owner(_) ->
            ok = ?ON(Core, mria:create_table(Tab, [ {rlog_shard, Shard}
                                                  , {merge_table, true}
                                                  , {node_pattern, #{ match => {Tab, '_', '$1'}
-                                                                   , owner => {node, '$1'}}}
+                                                                   , owner => {node, '$1'}
+                                                                   }}
                                                  , {auto_clean, true}
                                                  ])),
            ok = mria_mnesia_test_util:wait_tables([Tab], [Core]),
