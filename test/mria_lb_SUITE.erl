@@ -236,17 +236,20 @@ t_custom_compat_check(_Config) ->
                                     Val =:= chosen_one
                             end
                        },
-           {ok, _, C1} = mria_ct:create_node(~"c1", core, MriaOpts, undefined, #{start => true}),
-           {ok, _, _C2} = mria_ct:create_node(~"c2", core, MriaOpts, C1, #{start => true}),
-           {ok, _, C3} = mria_ct:create_node(~"c3", core, MriaOpts, C1, #{start => true}),
-           {ok, _, R1} = mria_ct:create_node(~"r1", replicant, MriaOpts, C1, #{start => true}),
+           {ok, _, C1} = mria_ct:create_node(~"c1", core, MriaOpts, [], undefined, #{start => true}),
+           {ok, _, _C2} = mria_ct:create_node(~"c2", core, MriaOpts, [], C1, #{start => true}),
+           {ok, _, C3} = mria_ct:create_node(~"c3", core, MriaOpts, [], C1, #{start => true}),
+           spawn_link(
+             fun() ->
+                     timer:sleep(3_000),
+                     ?ON(C3,
+                         mria_config:register_callback(
+                           lb_custom_info,
+                           fun() -> chosen_one end))
+             end),
+           {ok, _, R1} = mria_ct:create_node(~"r1", replicant, MriaOpts, [], C1, #{start => true}),
 
            mria_mnesia_test_util:stabilize(1000),
-           ?ON(C3,
-               mria_config:register_callback(
-                 lb_custom_info,
-                 fun() -> chosen_one end)),
-           ping_lb(R1),
 
            ?assertEqual(
               {ok, C3},

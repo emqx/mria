@@ -217,7 +217,7 @@ t_rocksdb_table(_) ->
                                            #{ app => mnesia_rocksdb
                                             , env => #{semantics => fast}
                                             }}
-                                        | mria_ct:fixtures(core, #{}, N1)
+                                        | mria_ct:fixtures(core, #{}, N1, [])
                                         ]
                           }),
             {ok, N2} = familiar:start_site(S2),
@@ -416,9 +416,9 @@ t_rlog_smoke_test(_) ->
            %% Start the nodes:
            Opts = #{start => true},
            MriaOpts = #{bootstrapper_chunk_config => #{count_limit => 3}},
-           {ok, _, N1} = mria_ct:create_node(<<"c1">>, core, MriaOpts, undefined, Opts),
-           {ok, _, N2} = mria_ct:create_node(<<"c2">>, core, MriaOpts, N1, Opts),
-           {ok, S3, N3} = mria_ct:create_node(<<"r1">>, replicant, MriaOpts, undefined, Opts),
+           {ok, _, N1} = mria_ct:create_node(<<"c1">>, core, MriaOpts, [], undefined, Opts),
+           {ok, _, N2} = mria_ct:create_node(<<"c2">>, core, MriaOpts, [], N1, Opts),
+           {ok, S3, N3} = mria_ct:create_node(<<"r1">>, replicant, MriaOpts, [], undefined, Opts),
            Nodes = [N1, N2, N3],
            ok = mria_ct:join(N3, N1),
            ok = mria_mnesia_test_util:wait_tables([N1, N2]),
