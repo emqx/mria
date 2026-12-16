@@ -76,4 +76,6 @@
 
 -define(mria_stopping, stopping).
 
+-define(mria_shard_barrier(SHARD), {mria_shard, SHARD}).
+
 -endif.
