@@ -175,11 +175,11 @@ notify_core_node_down(Shard) ->
     do_notify_down(?core_node, Shard).
 
 -spec maybe_set_barrier(mria_rlog:shard(), _IsMerge :: boolean(), mria_rlog:maybe_run_level()) -> ok.
-maybe_set_barrier(_, true, _) ->
-    ok;
-maybe_set_barrier(_, _, undefined) ->
+maybe_set_barrier(_Shard, IsMerge, RunLevel) when IsMerge;
+                                                  not is_integer(RunLevel) ->
     ok;
 maybe_set_barrier(Shard, false, RunLevel) when is_integer(RunLevel) ->
+    ?tp(debug, mria_shard_boot_barrier, #{is => true, shard => Shard, rl => RunLevel}),
     Hint = ~"Waiting for replication of Mria shard",
     classy_boot:set_barrier(?mria_shard_barrier(Shard), RunLevel, [async, monitor, {hint, Hint}]).
 

@@ -34,6 +34,9 @@
 
 -define(timetrap, 60_000).
 
+-define(rl_create_tabs, ?mria_rl_ready + 1).
+-define(rl_tabs_read, ?rl_create_tabs + 1).
+
 all() -> mria_ct:all(?MODULE).
 
 init_per_suite(Config) ->
