@@ -130,13 +130,13 @@ apply_heal_plan(ClusterViews) ->
         SplitView = [Survivors | Rest] ->
             Victims = lists:usort(lists:append(Rest)),
             Coordinator = coordinator(Survivors),
-            ?tp(info, mria_autoheal_plan, #{ survivors   => Survivors
-                                           , victims     => Victims
-                                           , split_view  => SplitView
-                                           , coordinator => Coordinator
-                                           }),
             case Victims of
                 [_ | _] ->
+                    ?tp(info, mria_autoheal_plan, #{ survivors   => Survivors
+                                                   , victims     => Victims
+                                                   , split_view  => SplitView
+                                                   , coordinator => Coordinator
+                                                   }),
                     mria_node_monitor:cast(Coordinator,
                                            {heal_partition, [Survivors, Victims]});
                 [] ->
