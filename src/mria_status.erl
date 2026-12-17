@@ -184,8 +184,12 @@ maybe_set_barrier(Shard, false, RunLevel) when is_integer(RunLevel) ->
     classy_boot:set_barrier(?mria_shard_barrier(Shard), RunLevel, [async, monitor, {hint, Hint}]).
 
 -spec rm_barrier(mria_rlog:shard()) -> ok.
+-ifdef(CONCUERROR).
+rm_barrier(_Shard) -> ok.
+-else.
 rm_barrier(Shard) ->
     classy_boot:rm_barrier(?mria_shard_barrier(Shard)).
+-endif.
 
 -spec notify_shard_up(mria_rlog:shard(), _AgentPid :: pid()) -> ok.
 notify_shard_up(Shard, Upstream) ->
