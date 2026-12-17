@@ -210,8 +210,8 @@ get_shard_lag(Shard) ->
         {replicant, disconnected} ->
             disconnected;
         {replicant, {ok, Upstream}} ->
-            RemoteSeqNo = erpc:call(Upstream, ?MODULE, get_stat, [Shard, ?core_intercept], 1000),
             MySeqNo = get_stat(Shard, ?replicant_import),
+            RemoteSeqNo = erpc:call(Upstream, ?MODULE, get_stat, [Shard, ?core_intercept], 1000),
             case is_number(RemoteSeqNo) andalso is_number(MySeqNo) of
                 true ->
                     RemoteSeqNo - MySeqNo;
