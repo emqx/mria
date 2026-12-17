@@ -81,7 +81,7 @@ init(_) ->
                 , intensity => 100
                 , period    => 1
                 },
-    {ok, MetaShard} = shard_sup(?mria_meta_shard, undefined),
+    {ok, MetaShard} = shard_sup(?mria_meta_shard, ?mria_rl_schema),
     {ok, {SupFlags, [MetaShard]}}.
 
 %%================================================================================

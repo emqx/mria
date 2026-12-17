@@ -47,6 +47,7 @@ t_autoheal(Config) when is_list(Config) ->
                       Site,
                       core,
                       #{cluster_autoheal => 200},
+                      [],
                       JoinTo,
                       #{ start => true
                        , peer => #{args => ["-kernel", "prevent_overlapping_partitions", "false"]}

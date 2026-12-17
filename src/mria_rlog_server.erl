@@ -128,6 +128,8 @@ init({Parent, Shard, MaybeRunLevel}) ->
                                  }),
     ?tp(info, "starting_rlog_shard", #{shard => Shard}),
     ?tp(rlog_server_start, #{node => node()}),
+    {ok, IsMerge} = mria_schema:is_merge_shard(Shard),
+    mria_status:maybe_set_barrier(Shard, IsMerge, MaybeRunLevel),
     {ok, {Parent, Shard, MaybeRunLevel}, {continue, post_init}}.
 
 handle_continue(post_init, {Parent, Shard, MaybeRunLevel}) ->

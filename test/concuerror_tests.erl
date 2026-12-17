@@ -19,7 +19,6 @@
 -module(concuerror_tests).
 
 -include_lib("eunit/include/eunit.hrl").
--define(CONCUERROR, true).
 -include_lib("snabbkaffe/include/snabbkaffe.hrl").
 
 %% Note: the number of interleavings that Concuerror has to explore
@@ -31,6 +30,7 @@
 %% Check that waiting for shards with timeout=infinity always results in `ok'.
 wait_for_shards_inf_test() ->
     optvar:init(),
+    Mock = mock_rm_barrier(),
     try
         spawn(fun() ->
                       catch mria_status:notify_shard_up(foo, self())
@@ -42,12 +42,14 @@ wait_for_shards_inf_test() ->
         ?assertMatch(ok, mria_status:wait_for_shards([foo, bar], infinity)),
         ?assertMatch([], flush())
     after
+        unmock_rm_barrier(Mock),
         cleanup()
     end.
 
 %% Check that events published with different tags don't leave garbage messages behind
 notify_different_tags_test() ->
     optvar:init(),
+    Mock = mock_rm_barrier(),
     try
         spawn(fun() ->
                       catch mria_status:notify_shard_up(foo, self())
@@ -58,6 +60,7 @@ notify_different_tags_test() ->
         ?assertMatch(ok, mria_status:wait_for_shards([foo], infinity)),
         ?assertMatch([], flush())
     after
+        unmock_rm_barrier(Mock),
         cleanup()
     end.
 
@@ -78,6 +81,7 @@ get_core_node_test() ->
 %% Check that waiting for shards with a finite timeout never hangs forever:
 wait_for_shards_timeout_test() ->
     optvar:init(),
+    Mock = mock_rm_barrier(),
     try
         spawn(fun() ->
                       catch mria_status:notify_shard_up(foo, self())
@@ -103,6 +107,7 @@ wait_for_shards_timeout_test() ->
         %% concuerror for the waker processes:
         mria_status:notify_shard_up(foo, self()),
         mria_status:notify_shard_up(bar, self()),
+        unmock_rm_barrier(Mock),
         cleanup()
     end.
 
@@ -238,6 +243,37 @@ cleanup() ->
         false ->
             catch optvar:stop()
     end.
+
+-ifdef(CONCUERROR).
+%% `mria_status:rm_barrier/1' is a nop in the concuerror profile:
+mock_rm_barrier() -> undefined.
+
+unmock_rm_barrier(_Mock) -> ok.
+
+-else.
+mock_rm_barrier() ->
+    Pid = spawn_link(fun rm_barrier_mock/0),
+    %% Register it here rather than in the mock, to avoid a race:
+    register(classy_boot, Pid),
+    Pid.
+
+unmock_rm_barrier(Mock) ->
+    %% The mock may still be terminating when the next testcase starts:
+    catch unregister(classy_boot),
+    Mock ! stop,
+    ok.
+
+rm_barrier_mock() ->
+    receive
+        {'$gen_call', From, {call_rm_barrier, _LockId}} ->
+            gen:reply(From, ok),
+            rm_barrier_mock();
+        {'$gen_call', _From, Request} ->
+            exit({unexpected_classy_boot_call, Request});
+        stop ->
+            ok
+    end.
+-endif.
 
 %% Hack to detect if running under concuerror:
 is_concuerror() ->
