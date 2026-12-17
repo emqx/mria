@@ -206,6 +206,67 @@ t_bootstrap(_) ->
        [ fun mria_rlog_props:no_unexpected_events/1
        ]).
 
+%% Check that a replicant can't reach the ready run level until its meta
+%% shard is synced, and that the shard boot barrier is reported by the
+%% classy diagnostics while it's waiting.
+t_shard_boot_barrier(_) ->
+    ?check_trace(
+       #{timetrap => ?timetrap},
+       begin
+           {ok, _, Core} = mria_ct:create_start_node(<<"c1">>, core, undefined),
+           mria_ct:wait_quorum([Core]),
+           %% Make sure the replicant can't complete the bootstrap of the meta shard:
+           ok = ?ON(Core, sys:suspend(?mria_meta_shard)),
+           try
+               {Starter, Site} = start_site_async(<<"r1">>, replicant, Core),
+               Replicant = wait_node(Site),
+               %% Wait until the replicant is held at the schema run level:
+               ?retry(100, 100,
+                      ?assertMatch(
+                         #{ run_level := #{ current := ?mria_rl_schema
+                                          , target := ?mria_rl_schema
+                                          }
+                          , blockers := [ {?mria_rl_schema, ?mria_shard_barrier(?mria_meta_shard), Hint} ]
+                          , running_hook := false
+                          } when is_binary(Hint),
+                         ?ON(Replicant, classy_boot:diagnostics(#{blocker_levels => 1})))),
+               ?assertMatch({timeout, _}, ?ON(Replicant, mria_rlog:wait_for_shards([?mria_meta_shard], 0))),
+               %% Now let the replicant complete the bootstrap:
+               ok = ?ON(Core, sys:resume(?mria_meta_shard)),
+               {ok, Replicant} = await_site_start(Starter),
+               ok = wait_run_level(Replicant, ?mria_rl_ready),
+               ?assertMatch(#{blockers := []}, ?ON(Replicant, classy_boot:diagnostics(#{blocker_levels => 1}))),
+               ?assertEqual(ok, ?ON(Replicant, mria_rlog:wait_for_shards([?mria_meta_shard], 0))),
+               {Core, Replicant}
+           after
+               catch ?ON(Core, sys:resume(?mria_meta_shard))
+           end
+       end,
+       [ {"Replicant reaches the ready run level only after the meta shard is up",
+          fun({_Core, Replicant}, Trace) ->
+                  ?strict_causality( #{?snk_kind := state_change, to := normal, shard := ?mria_meta_shard}
+                                   , #{?snk_kind := classy_enter_run_level, n := ?mria_rl_ready}
+                                   , ?of_node(Replicant, Trace) )
+          end}
+        | common_checks()]).
+
+%% Check that the core node lifts the boot barrier of the meta shard when
+%% the shard server is ready.
+t_shard_boot_barrier_core(_) ->
+    ?check_trace(
+       #{timetrap => ?timetrap},
+       begin
+           {ok, _, Core} = mria_ct:create_start_node(<<"c1">>, core, undefined),
+           ok = wait_run_level(Core, ?mria_rl_ready),
+           ?assertMatch(#{blockers := []}, ?ON(Core, classy_boot:diagnostics(#{blocker_levels => 1}))),
+           Core
+       end,
+       fun(Core, Trace) ->
+               ?strict_causality( #{?snk_kind := "Shard server ready", shard := ?mria_meta_shard}
+                                , #{?snk_kind := classy_enter_run_level, n := ?mria_rl_ready}
+                                , ?of_node(Core, Trace) )
+       end).
+
 t_rocksdb_table(_) ->
     ?check_trace(
         begin
@@ -2757,3 +2818,29 @@ running_nodes(Nodes) ->
          {ok, L} -> L;
          _       -> I
      end || I <- erpc:multicall(Nodes, mria, running_nodes, [])].
+
+%% `familiar:start_site' blocks until the node is ready, so run it in the background:
+start_site_async(SiteId, Role, JoinTo) ->
+    {ok, Site} = mria_ct:create_node(SiteId, Role, #{}, [], JoinTo, #{}),
+    Parent = self(),
+    Starter = spawn(fun() ->
+                          Parent ! {site_started, self(), catch familiar:start_site(Site)}
+                  end),
+    {Starter, Site}.
+
+await_site_start(Starter) ->
+    receive
+        {site_started, Starter, {ok, Node}} ->
+            {ok, Node};
+        {site_started, Starter, Other} ->
+            error({site_start_failed, Other})
+    after 30_000 ->
+            error(site_start_timeout)
+    end.
+
+wait_node(Site) ->
+    ?retry(100, 100, familiar:which_node(Site)).
+
+wait_run_level(Node, Level) ->
+    ?retry(100, 100, ?assert(Level =< rpc:call(Node, classy_boot, run_level, [current]))),
+    ok.
