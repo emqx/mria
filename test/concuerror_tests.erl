@@ -265,8 +265,13 @@ unmock_rm_barrier(Mock) ->
 
 rm_barrier_mock() ->
     receive
-        {'$gen_call', From, {call_rm_barrier, _LockId}} ->
-            gen:reply(From, ok),
+        {'$gen_call', From, {call_rm_barrier, {mria_shard, Shard}}} ->
+            case mria_status:wait_for_shards([Shard], 0) of
+                ok ->
+                    gen:reply(From, ok);
+                Other ->
+                    exit({barrier_lifted_before_shard_up, Shard, Other})
+            end,
             rm_barrier_mock();
         {'$gen_call', _From, Request} ->
             exit({unexpected_classy_boot_call, Request});

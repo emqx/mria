@@ -193,8 +193,10 @@ rm_barrier(Shard) ->
 
 -spec notify_shard_up(mria_rlog:shard(), _AgentPid :: pid()) -> ok.
 notify_shard_up(Shard, Upstream) ->
-    rm_barrier(Shard),
-    do_notify_up(?upstream_pid, Shard, Upstream).
+    %% The status must be published before the barrier is lifted, since
+    %% the hooks of the next run level run immediately after that:
+    do_notify_up(?upstream_pid, Shard, Upstream),
+    rm_barrier(Shard).
 
 -spec notify_shard_down(mria_rlog:shard()) -> ok.
 notify_shard_down(Shard) ->
