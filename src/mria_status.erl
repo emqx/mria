@@ -181,7 +181,9 @@ maybe_set_barrier(_Shard, IsMerge, RunLevel) when IsMerge;
 maybe_set_barrier(Shard, false, RunLevel) when is_integer(RunLevel) ->
     ?tp(debug, mria_shard_boot_barrier, #{is => true, shard => Shard, rl => RunLevel}),
     Hint = ~"Waiting for replication of Mria shard",
-    classy_boot:set_barrier(?mria_shard_barrier(Shard), RunLevel, [async, monitor, {hint, Hint}]).
+    %% A barrier at run level R still lets the node enter R, so it's set
+    %% one level below the one where the shard has to be up:
+    classy_boot:set_barrier(?mria_shard_barrier(Shard), RunLevel - 1, [async, monitor, {hint, Hint}]).
 
 -spec rm_barrier(mria_rlog:shard()) -> ok.
 -ifdef(CONCUERROR).
