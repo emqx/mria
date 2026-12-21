@@ -144,8 +144,9 @@ handle_event(info, Tx = #entry{}, State, D) ->
 handle_event(info, Ack = #imported{}, State, D) ->
     handle_importer_ack(State, Ack, D);
 %% Events specific to `disconnected' state:
-handle_event(enter, OldState, ?disconnected, D) ->
+handle_event(enter, OldState, ?disconnected, D = #d{parent_sup = Sup}) ->
     handle_state_trans(OldState, ?disconnected, D),
+    mria_shard_downstream_sup:stop_importer_worker(Sup),
     initiate_reconnect(D);
 handle_event(state_timeout, ?reconnect, ?disconnected, D) ->
     handle_reconnect(D);
