@@ -71,6 +71,7 @@
 
         , create_table/2
         , wait_for_tables/1
+        , ensure_shard/2
         ]).
 
 %% Misc. API:
@@ -315,6 +316,14 @@ wait_for_tables(Tables) ->
         Err ->
             Err
     end.
+
+%% @doc Start the processes of the shard if they aren't running yet.
+%%
+%% `RunLevel' is the run level at which the shard is up: the boot is
+%% held one level below it until then.
+-spec ensure_shard(mria_rlog:shard(), mria_rlog:maybe_run_level()) -> ok.
+ensure_shard(Shard, RunLevel) ->
+    mria_rlog:ensure_shard(Shard, RunLevel).
 
 -spec ro_transaction(mria_rlog:shard(), fun(() -> A)) -> t_result(A).
 ro_transaction(Shard, Fun) ->

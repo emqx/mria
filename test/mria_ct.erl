@@ -114,7 +114,7 @@ create_boot_tab(RunLevel) ->
                                       , {record_name, ?boot_tab}
                                       , {attributes, [key, val]}
                                       ]),
-    ok = mria_rlog:ensure_shard(?boot_shard, RunLevel + 1).
+    ok = mria:ensure_shard(?boot_shard, RunLevel + 1).
 
 check_boot_tab() ->
     ?tp(notice, boot_tab_check,
