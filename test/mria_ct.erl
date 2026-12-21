@@ -77,7 +77,7 @@ setup_init_hooks({_Cluster, Site}, OnRunLevel) ->
                         end,
                         0),
     %% Imitate business applications:
-    _ = [classy:on_run_level(I, 0) || I <- OnRunLevel],
+    _ = [classy:on_run_level(create_table_hook(RunLevel), 0) || RunLevel <- OnRunLevel],
     classy:on_run_level(fun ?MODULE:on_run_level/2, 99).
 
 on_run_level(enter, ?classy_rl_ready) ->
@@ -89,6 +89,39 @@ on_run_level(leave, ?classy_rl_quorum) ->
     optvar:unset(test_mria_quorum);
 on_run_level(_, _) ->
     ok.
+
+-define(boot_tab, mria_ct_boot_tab).
+-define(boot_shard, mria_ct_boot_shard).
+
+boot_shard() -> ?boot_shard.
+
+%% Imitate a business application that creates a table in a run level
+%% hook and asks mria to have the shard ready on the next run level,
+%% instead of waiting for the table.
+create_table_hook(RunLevel) ->
+    fun(enter, Level) when Level =:= RunLevel ->
+            create_boot_tab(RunLevel);
+       (enter, Level) when Level =:= RunLevel + 1 ->
+            check_boot_tab();
+       (_, _) ->
+            ok
+    end.
+
+create_boot_tab(RunLevel) ->
+    %% Idempotent:
+    ok = mria:create_table(?boot_tab, [ {storage, ram_copies}
+                                      , {rlog_shard, ?boot_shard}
+                                      , {record_name, ?boot_tab}
+                                      , {attributes, [key, val]}
+                                      ]),
+    ok = mria_rlog:ensure_shard(?boot_shard, RunLevel + 1).
+
+check_boot_tab() ->
+    ?tp(notice, boot_tab_check,
+        #{ shard      => ?boot_shard
+         , shard_up   => mria_status:wait_for_shards([?boot_shard], 0)
+         , local_copy => mnesia:table_info(?boot_tab, where_to_read) =:= node()
+         }).
 
 wait_quorum(Nodes) ->
     ?assertMatch(
