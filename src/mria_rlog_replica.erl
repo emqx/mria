@@ -55,18 +55,19 @@
 -define(reconnect, reconnect).
 
 -record(d,
-        { shard                        :: mria_rlog:shard()
-        , parent_sup                   :: pid()
-        , upstream                     :: upstream()
-        , is_merge_shard               :: boolean()
-        , remote_core_node = undefined :: node() | undefined
-        , run_level = undefined       :: mria_rlog:maybe_run_level()
-        , agent                        :: pid() | undefined
-        , checkpoint       = undefined :: mria_rlog_server:checkpoint() | undefined
-        , next_batch_seqno = 0         :: non_neg_integer()
-        , replayq                      :: replayq:q() | undefined
-        , importer_worker              :: pid() | undefined
-        , importer_ref = false         :: false | reference()
+        { shard                :: mria_rlog:shard()
+        , parent_sup           :: pid()
+        , upstream             :: upstream()
+        , is_merge_shard       :: boolean()
+        , remote_core_node     :: node() | undefined
+        , run_level            :: mria_rlog:maybe_run_level()
+        , agent                :: pid() | undefined
+        , checkpoint           :: mria_rlog_server:checkpoint() | undefined
+        , next_batch_seqno = 0 :: non_neg_integer()
+        , replayq              :: replayq:q() | undefined
+        , importer_worker      :: pid() | undefined
+        , importer_ref = false :: false | reference()
+        , bootstrap_client     :: pid() | undefined
         }).
 
 -type data() :: #d{}.
@@ -172,6 +173,8 @@ handle_event(enter, OldState, State, Data) ->
     handle_state_trans(OldState, State, Data);
 handle_event(info, {'EXIT', Agent, Reason}, State, D = #d{agent = Agent}) ->
     handle_agent_down(State, Reason, D);
+handle_event(info, {'EXIT', Client, Reason}, ?bootstrap, D = #d{bootstrap_client = Client}) ->
+    handle_bootstrap_client_down(Reason, D);
 handle_event(EventType, Event, State, Data) ->
     handle_unknown(EventType, Event, State, Data).
 
@@ -284,29 +287,59 @@ initiate_bootstrap(D) ->
       , is_merge_shard   = IsMerge
       } = D,
     IsMerge orelse mria_status:notify_rpc_target_up(Shard, Remote),
-    _Pid = mria_shard_downstream_sup:start_bootstrap_client(ParentSup, Shard, Remote, self()),
-    ReplayqMemOnly = application:get_env(mria, rlog_replayq_mem_only, true),
-    ReplayqBaseDir = application:get_env(mria, rlog_replayq_dir, "/tmp/rlog"),
-    ReplayqExtraOpts = application:get_env(mria, rlog_replayq_options, #{}),
-    mria_schema:wait_for_tables(mria_schema:tables_of_shard(Shard)),
-    Q = replayq:open(ReplayqExtraOpts
-                     #{ mem_only => ReplayqMemOnly
-                      , sizer    => fun(_) -> 1 end
-                      , dir      => filename:join(ReplayqBaseDir, atom_to_list(Shard))
-                      }),
-    {keep_state, D#d{replayq = Q}}.
+    case mria_shard_downstream_sup:start_bootstrap_client(ParentSup, Shard, Remote, self()) of
+        {ok, Client} ->
+            %% The replica must notice the death of the client to retry
+            %% the bootstrap instead of waiting for its completion
+            %% forever:
+            link(Client),
+            ReplayqMemOnly = application:get_env(mria, rlog_replayq_mem_only, true),
+            ReplayqBaseDir = application:get_env(mria, rlog_replayq_dir, "/tmp/rlog"),
+            ReplayqExtraOpts = application:get_env(mria, rlog_replayq_options, #{}),
+            mria_schema:wait_for_tables(mria_schema:tables_of_shard(Shard)),
+            Q = replayq:open(ReplayqExtraOpts
+                             #{ mem_only => ReplayqMemOnly
+                              , sizer    => fun(_) -> 1 end
+                              , dir      => filename:join(ReplayqBaseDir, atom_to_list(Shard))
+                              }),
+            {keep_state, D#d{ replayq          = Q
+                            , bootstrap_client = Client
+                            }};
+        {error, Reason} ->
+            ?tp(warning, mria_rlog_replica_start_bootstrap_fail,
+                #{ shard    => Shard
+                 , upstream => Remote
+                 , reason   => Reason
+                 }),
+            {next_state, ?disconnected, D}
+    end.
+
+-spec handle_bootstrap_client_down(term(), data()) -> fsm_result().
+handle_bootstrap_client_down(Reason, D) ->
+    ?tp(warning, mria_rlog_replica_bootstrap_fail,
+        #{ shard    => D#d.shard
+         , upstream => D#d.remote_core_node
+         , reason   => Reason
+         }),
+    {next_state, ?disconnected, D#d{bootstrap_client = undefined}}.
 
 -spec initiate_local_replay(data()) -> fsm_result().
 initiate_local_replay(D) ->
     async_replay(?local_replay, D).
 
 -spec handle_bootstrap_complete(mria_rlog_server:checkpoint(), data()) -> fsm_result().
-handle_bootstrap_complete(Checkpoint, D) ->
+handle_bootstrap_complete(Checkpoint, D = #d{bootstrap_client = BC}) ->
     ?tp(info, "Bootstrap of the shard is complete",
         #{ checkpoint => Checkpoint
          , shard      => D#d.shard
          }),
-    {next_state, ?local_replay, D#d{ checkpoint = Checkpoint
+    %% Forget the bootstrapper client:
+    unlink(BC),
+    receive {'EXIT', BC, _} -> ok
+    after 0 -> ok
+    end,
+    {next_state, ?local_replay, D#d{ checkpoint       = Checkpoint
+                                   , bootstrap_client = undefined
                                    }}.
 
 -spec handle_agent_down(state(), term(), data()) -> fsm_result().
@@ -396,6 +429,7 @@ initiate_reconnect(#d{ shard = Shard
             , next_batch_seqno = 0
             , importer_worker  = undefined
             , importer_ref     = false
+            , bootstrap_client = undefined
             },
     {keep_state, D, [{state_timeout, 0, ?reconnect}]}.
 

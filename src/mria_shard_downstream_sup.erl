@@ -50,18 +50,20 @@ start_importer_worker(SupPid, Shard, Upstream, IsMergeShard, SeqNo) ->
             , type        => worker
             , shutdown    => ?shutdown
             },
-    start_worker(SupPid, Id, Spec).
+    {ok, Pid} = start_worker(SupPid, Id, Spec),
+    Pid.
 
 -spec stop_importer_worker(pid()) -> ok.
 stop_importer_worker(SupPid) ->
     stop_worker(SupPid, importer_worker).
 
--spec start_bootstrap_client(pid(), mria_rlog:shard(), node(), pid()) -> pid().
+-spec start_bootstrap_client(pid(), mria_rlog:shard(), node(), pid()) ->
+          {ok, pid()} | {error, term()}.
 start_bootstrap_client(SupPid, Shard, RemoteNode, ReplicaPid) ->
     Id = bootstrap_client,
     Spec = #{ id       => Id
             , start    => {mria_bootstrapper, start_link_client, [Shard, RemoteNode, ReplicaPid]}
-            , restart  => transient
+            , restart  => temporary
             , type     => worker
             , shutdown => ?shutdown
             },
@@ -93,8 +95,7 @@ init({Shard, Upstream, MaybeRunLevel}) ->
 
 start_worker(SupPid, Id, Spec) ->
     stop_worker(SupPid, Id),
-    {ok, Pid} = supervisor:start_child(SupPid, Spec),
-    Pid.
+    supervisor:start_child(SupPid, Spec).
 
 stop_worker(SupPid, Id) ->
     _ = supervisor:terminate_child(SupPid, Id),
