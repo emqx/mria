@@ -2660,6 +2660,55 @@ t_replicant_create_table_stopping(_) ->
        end,
        []).
 
+%% This testcase verifies that shard lag metric doesn't become negative after restart of a core node.
+t_shard_lag(_) ->
+    Tab = ?FUNCTION_NAME,
+    Shard = ?FUNCTION_NAME,
+    ?check_trace(
+       #{timetrap => ?timetrap},
+       begin
+           {ok, S1, N1} = mria_ct:create_start_node(~"c1", core, undefined),
+           {ok, _S2, N2} = mria_ct:create_node(
+                             ~"r1",
+                             replicant,
+                             #{rlog_replica_reconnect_interval => 100},
+                             [],
+                             N1,
+                             #{start => true}),
+           Nodes = [N1, N2],
+           CreateTable = fun(Node) ->
+                                 ?assertMatch(
+                                    ok,
+                                    ?ON(Node,
+                                        begin
+                                            mria:create_table(Tab, [{type, set}, {rlog_shard, Shard}]),
+                                            mria:wait_for_tables([Tab])
+                                        end))
+                         end,
+           [CreateTable(N) || N <- Nodes],
+           assert_lag(Shard, N2, 0),
+           %% 1. Pause replicant - lag should become positive:
+           ?force_ordering(
+              #{?snk_kind := test_stage1},
+              #{?snk_kind := importer_worker_import_batch}),
+           ?ON(N1, mria:dirty_write({Tab, 1, 1})),
+           assert_lag(Shard, N2, 1),
+           ?tp(notice, test_stage1, #{}),
+           assert_lag(Shard, N2, 0),
+           %% 2. Restart core:
+           ok = familiar:stop_site(S1),
+           {ok, N1} = familiar:start_site(S1),
+           mria_mnesia_test_util:stabilize(1000),
+           CreateTable(N1),
+           mria_mnesia_test_util:stabilize(1000),
+           assert_lag(Shard, N2, 0)
+       end,
+       []).
+
+assert_lag(Shard, Node, N) ->
+    ?retry(100, 10,
+           ?assertEqual(N, ?ON(Node, mria_status:get_shard_lag(Shard)))).
+
 get_preferred_core_node(Shard, Replicant) ->
     ?ON(Replicant,
         begin
