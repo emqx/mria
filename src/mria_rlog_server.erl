@@ -133,6 +133,10 @@ init({Parent, Shard, MaybeRunLevel}) ->
     {ok, {Parent, Shard, MaybeRunLevel}, {continue, post_init}}.
 
 handle_continue(post_init, {Parent, Shard, MaybeRunLevel}) ->
+    %% TODO: This waits forever if the local copy of one of the tables is
+    %% missing, e.g. after a failed schema update (see
+    %% `mria_schema:apply_schema_op/2'), making the node unreachable as
+    %% an upstream for the peers.
     Tables = process_schema(Shard),
     mria_schema:wait_for_tables(Tables),
     mria_schema:subscribe_to_shard_schema_updates(Shard),
