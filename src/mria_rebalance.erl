@@ -188,7 +188,8 @@ collect() ->
     Return = erpc:multicall(Cores, ?MODULE, list_agents, []),
     L = [{Shard, Node, Agents} ||
             {Node, {ok, L}} <- lists:zip(Cores, Return),
-            {Shard, Agents} <- L],
+            {Shard, Agents} <- L,
+            is_valid_shard(Shard)],
     maps:groups_from_list(
       fun({Shard, _, _}) ->
               Shard
@@ -214,6 +215,12 @@ list_agents() ->
 %%================================================================================
 %% Internal functions
 %%================================================================================
+
+is_valid_shard(Shard) ->
+    case mria_schema:is_merge_shard(Shard) of
+        {ok, false} -> true;
+        _           -> false
+    end.
 
 pop_task([]) ->
     undefined;
