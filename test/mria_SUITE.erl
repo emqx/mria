@@ -34,6 +34,9 @@
 
 -define(timetrap, 60_000).
 
+-define(rl_create_tabs, ?mria_rl_ready + 1).
+-define(rl_tabs_read, ?rl_create_tabs + 1).
+
 all() -> mria_ct:all(?MODULE).
 
 init_per_suite(Config) ->
@@ -203,6 +206,58 @@ t_bootstrap(_) ->
        [ fun mria_rlog_props:no_unexpected_events/1
        ]).
 
+%% Check that a table created in a run level hook with
+%% `mria_rlog:ensure_shard/2', instead of waiting for it, is ready on
+%% the next run level on all nodes, also after the system restarts.
+t_boot_create_table(_) ->
+    ?check_trace(
+       #{timetrap => ?timetrap},
+       begin
+           {ok, _, N1} = mria_ct:create_start_node(<<"c1">>, core, [?rl_create_tabs], undefined),
+           mria_ct:wait_quorum([N1]),
+           {ok, _, N2} = mria_ct:create_start_node(<<"c2">>, core, [?rl_create_tabs], N1),
+           {ok, _, N3} = mria_ct:create_start_node(<<"r1">>, replicant, [?rl_create_tabs], N1),
+           Nodes = [N1, N2, N3],
+           _ = [wait_ready(N) || N <- Nodes],
+           _ = [restart_system(N) || N <- [N2, N3, N1]],
+           Nodes
+       end,
+       boot_tab_checks()).
+
+%% Check that the table creation also works when the system is restarted
+%% in other states: when the replicant has lost the cores, and when the
+%% cores come back one by one.
+t_boot_create_table_restart(_) ->
+    ?check_trace(
+       #{timetrap => ?timetrap},
+       begin
+           {ok, _, N1} = mria_ct:create_start_node(<<"c1">>, core, [?rl_create_tabs], undefined),
+           mria_ct:wait_quorum([N1]),
+           {ok, _, N2} = mria_ct:create_start_node(<<"c2">>, core, [?rl_create_tabs], N1),
+           {ok, _, N3} = mria_ct:create_start_node(<<"r1">>, replicant, [?rl_create_tabs], N1),
+           Nodes = [N1, N2, N3],
+           _ = [wait_ready(N) || N <- Nodes],
+           %% Stop the cores and wait until the replicant notices it:
+           Shard = mria_ct:boot_shard(),
+           {_, {ok, _}} = ?wait_async_action(
+                             [ok = ?ON(N, classy:stop_system()) || N <- [N1, N2]],
+                             #{?snk_kind := state_change, to := disconnected, shard := Shard, ?snk_meta := #{node := N3}},
+                             10_000),
+           %% Restart the replicant: it can't bootstrap the shards without the cores:
+           ok = ?ON(N3, classy:stop_system()),
+           ok = ?ON(N3, classy:start_system()),
+           ?retry(100, 100,
+                  ?assertEqual([?mria_shard_barrier(?mria_meta_shard)], held_by(N3))),
+           %% Bring the cores back:
+           {_, {ok, _}} = ?wait_async_action(
+                             [ok = ?ON(N, classy:start_system()) || N <- [N1, N2]],
+                             #{?snk_kind := boot_tab_check, ?snk_meta := #{node := N3}},
+                             10_000),
+           _ = [wait_ready(N) || N <- Nodes],
+           Nodes
+       end,
+       boot_tab_checks()).
+
 t_rocksdb_table(_) ->
     ?check_trace(
         begin
@@ -214,7 +269,7 @@ t_rocksdb_table(_) ->
                                            #{ app => mnesia_rocksdb
                                             , env => #{semantics => fast}
                                             }}
-                                        | mria_ct:fixtures(core, #{}, N1)
+                                        | mria_ct:fixtures(core, #{}, N1, [])
                                         ]
                           }),
             {ok, N2} = familiar:start_site(S2),
@@ -413,9 +468,9 @@ t_rlog_smoke_test(_) ->
            %% Start the nodes:
            Opts = #{start => true},
            MriaOpts = #{bootstrapper_chunk_config => #{count_limit => 3}},
-           {ok, _, N1} = mria_ct:create_node(<<"c1">>, core, MriaOpts, undefined, Opts),
-           {ok, _, N2} = mria_ct:create_node(<<"c2">>, core, MriaOpts, N1, Opts),
-           {ok, S3, N3} = mria_ct:create_node(<<"r1">>, replicant, MriaOpts, undefined, Opts),
+           {ok, _, N1} = mria_ct:create_node(<<"c1">>, core, MriaOpts, [], undefined, Opts),
+           {ok, _, N2} = mria_ct:create_node(<<"c2">>, core, MriaOpts, [], N1, Opts),
+           {ok, S3, N3} = mria_ct:create_node(<<"r1">>, replicant, MriaOpts, [], undefined, Opts),
            Nodes = [N1, N2, N3],
            ok = mria_ct:join(N3, N1),
            ok = mria_mnesia_test_util:wait_tables([N1, N2]),
@@ -2754,3 +2809,44 @@ running_nodes(Nodes) ->
          {ok, L} -> L;
          _       -> I
      end || I <- erpc:multicall(Nodes, mria, running_nodes, [])].
+
+restart_system(Node) ->
+    ok = ?ON(Node, classy:stop_system()),
+    {_, {ok, _}} = ?wait_async_action(?ON(Node, classy:start_system()),
+                                       #{?snk_kind := boot_tab_check, ?snk_meta := #{node := Node}},
+                                       10_000),
+    wait_ready(Node).
+
+%% Ids of the boot barriers that hold the node
+held_by(Node) ->
+    #{blockers := Blockers} = ?ON(Node, classy_boot:diagnostics(#{blocker_levels => 1})),
+    lists:sort([Id || {_Level, Id, _Hint} <- Blockers]).
+
+wait_ready(Node) ->
+    ?retry(100, 100, ?assert(?classy_rl_ready =< rpc:call(Node, classy_boot, run_level, [current]))),
+    ok.
+
+boot_tab_checks() ->
+    [ {"The table is ready on the next run level",
+       fun([N1, N2, N3], Trace) ->
+               Shard = mria_ct:boot_shard(),
+               ?assertMatch([], [E || E <- ?of_kind(boot_tab_check, Trace),
+                                    maps:get(shard_up, E) =/= ok
+                                    orelse maps:get(local_copy, E) =/= true]),
+               %% In each boot of the system the run level where the table
+               %% is used was entered only after the shard was up:
+               [ [?causality( #{?snk_kind := "Shard server ready", shard := Shard}
+                             , #{?snk_kind := classy_enter_run_level, n := ?rl_tabs_read}
+                             , Boot )
+                  || Boot <- boots(N, Trace)]
+                 || N <- [N1, N2]],
+               [?causality( #{?snk_kind := state_change, to := normal, shard := Shard}
+                           , #{?snk_kind := classy_enter_run_level, n := ?rl_tabs_read}
+                           , Boot )
+                || Boot <- boots(N3, Trace)],
+               true
+       end}
+    | common_checks()].
+
+boots(Node, Trace) ->
+    ?splitr_trace(#{?snk_kind := classy_enter_run_level, n := 1}, ?of_node(Node, Trace)).

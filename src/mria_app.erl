@@ -85,9 +85,9 @@ on_run_level(enter, ?mria_rl_create_schema) ->
 on_run_level(leave, ?mria_rl_create_schema) ->
     ok = mria_sup:terminate_rlog();
 on_run_level(enter, ?mria_rl_schema) ->
-    %% FIXME: use barriers instead:
-    Ret = mria_rlog:wait_for_shards([?mria_meta_shard], 5_000),
-    ?tp(notice, "Mria is running", #{ret => Ret});
+    %% This run level is reached when '?mria_meta_shard' is up and
+    %% synced. See `mria_shards_sup'.
+    ?tp(notice, "Mria is running", #{});
 on_run_level(_, _) ->
     ok.
 

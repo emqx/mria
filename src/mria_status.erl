@@ -27,6 +27,7 @@
          check_stopping/0,
          prep_restart/0,
          notify_rpc_target_up/2, notify_rpc_target_down/1, rpc_target/2,
+         maybe_set_barrier/3, rm_barrier/1,
          notify_shard_up/2, notify_shard_down/1, wait_for_shards/2,
          notify_core_node_up/2, notify_core_node_down/1, replica_get_core_node/2,
          notify_core_intercept_trans/2,
@@ -173,9 +174,31 @@ notify_core_node_up(Shard, Node) ->
 notify_core_node_down(Shard) ->
     do_notify_down(?core_node, Shard).
 
+-spec maybe_set_barrier(mria_rlog:shard(), _IsMerge :: boolean(), mria_rlog:maybe_run_level()) -> ok.
+maybe_set_barrier(_Shard, IsMerge, RunLevel) when IsMerge;
+                                                  not is_integer(RunLevel) ->
+    ok;
+maybe_set_barrier(Shard, false, RunLevel) when is_integer(RunLevel) ->
+    ?tp(debug, mria_shard_boot_barrier, #{is => true, shard => Shard, rl => RunLevel}),
+    Hint = ~"Waiting for replication of Mria shard",
+    %% A barrier at run level R still lets the node enter R, so it's set
+    %% one level below the one where the shard has to be up:
+    classy_boot:set_barrier(?mria_shard_barrier(Shard), RunLevel - 1, [async, monitor, {hint, Hint}]).
+
+-spec rm_barrier(mria_rlog:shard()) -> ok.
+-ifdef(CONCUERROR).
+rm_barrier(_Shard) -> ok.
+-else.
+rm_barrier(Shard) ->
+    classy_boot:rm_barrier(?mria_shard_barrier(Shard)).
+-endif.
+
 -spec notify_shard_up(mria_rlog:shard(), _AgentPid :: pid()) -> ok.
 notify_shard_up(Shard, Upstream) ->
-    do_notify_up(?upstream_pid, Shard, Upstream).
+    %% The status must be published before the barrier is lifted, since
+    %% the hooks of the next run level run immediately after that:
+    do_notify_up(?upstream_pid, Shard, Upstream),
+    rm_barrier(Shard).
 
 -spec notify_shard_down(mria_rlog:shard()) -> ok.
 notify_shard_down(Shard) ->

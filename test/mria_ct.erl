@@ -70,14 +70,15 @@ end_per_testcase(TestCase, Config) ->
     snabbkaffe:stop(),
     Config.
 
-setup_init_hooks({_Cluster, Site}) ->
+setup_init_hooks({_Cluster, Site}, OnRunLevel) ->
     %% Use deterministic site IDs
     classy:on_node_init(fun() ->
                                 classy_node:maybe_init_the_site(Site)
                         end,
                         0),
     %% Imitate business applications:
-    classy:on_run_level(fun ?MODULE:on_run_level/2, 0).
+    _ = [classy:on_run_level(create_table_hook(RunLevel), 0) || RunLevel <- OnRunLevel],
+    classy:on_run_level(fun ?MODULE:on_run_level/2, 99).
 
 on_run_level(enter, ?classy_rl_ready) ->
     ?tp_span(warning, initializing_run_level, #{node => node()},
@@ -89,19 +90,55 @@ on_run_level(leave, ?classy_rl_quorum) ->
 on_run_level(_, _) ->
     ok.
 
+-define(boot_tab, mria_ct_boot_tab).
+-define(boot_shard, mria_ct_boot_shard).
+
+boot_shard() -> ?boot_shard.
+
+%% Imitate a business application that creates a table in a run level
+%% hook and asks mria to have the shard ready on the next run level,
+%% instead of waiting for the table.
+create_table_hook(RunLevel) ->
+    fun(enter, Level) when Level =:= RunLevel ->
+            create_boot_tab(RunLevel);
+       (enter, Level) when Level =:= RunLevel + 1 ->
+            check_boot_tab();
+       (_, _) ->
+            ok
+    end.
+
+create_boot_tab(RunLevel) ->
+    %% Idempotent:
+    ok = mria:create_table(?boot_tab, [ {storage, ram_copies}
+                                      , {rlog_shard, ?boot_shard}
+                                      , {record_name, ?boot_tab}
+                                      , {attributes, [key, val]}
+                                      ]),
+    ok = mria:ensure_shard(?boot_shard, RunLevel + 1).
+
+check_boot_tab() ->
+    ?tp(notice, boot_tab_check,
+        #{ shard      => ?boot_shard
+         , shard_up   => mria_status:wait_for_shards([?boot_shard], 0)
+         , local_copy => mnesia:table_info(?boot_tab, where_to_read) =:= node()
+         }).
+
 wait_quorum(Nodes) ->
     ?assertMatch(
        {_, []},
        rpc:multicall(Nodes, optvar, read, [test_mria_quorum], infinity)).
 
 create_start_node(SiteId, Role, JoinTo) ->
-    create_node(SiteId, Role, #{}, JoinTo, #{start => true}).
+    create_node(SiteId, Role, #{}, [], JoinTo, #{start => true}).
 
-create_node(SiteId, Role, MriaOpts, JoinTo, FamiliarOpts) ->
+create_start_node(SiteId, Role, OnRunLevel, JoinTo) ->
+    create_node(SiteId, Role, #{}, OnRunLevel, JoinTo, #{start => true}).
+
+create_node(SiteId, Role, MriaOpts, OnRunLevel, JoinTo, FamiliarOpts) ->
     familiar:create_site(
       mria_ct:get_cluster(),
       SiteId,
-      FamiliarOpts#{ fixtures => fixtures(Role, MriaOpts, JoinTo)
+      FamiliarOpts#{ fixtures => fixtures(Role, MriaOpts, JoinTo, OnRunLevel)
                    }).
 
 -spec join(node() | classy:site(), node()) -> ok | {error, _}.
@@ -114,17 +151,18 @@ join(Node, JoinTo, Intent) when is_atom(Node) ->
 join(Site, JoinTo, Intent) ->
     familiar:call(Site, mria_join_fixture, do_join, [JoinTo, Intent]).
 
-fixtures(Role, MriaOpts, JoinTo) ->
+fixtures(Role, MriaOpts, JoinTo, OnRunLevel) ->
     [ {familiar_app,
        #{ app => classy
         , timeout => 15_000
         , env => fun(Site, _Node, _State) ->
-                         #{ setup_hooks => {?MODULE, setup_init_hooks, [Site]}
+                         #{ setup_hooks => {?MODULE, setup_init_hooks, [Site, OnRunLevel]}
                           , cleanup_check_interval => 100
                           , vote_retry_interval => 100
                           , rpc_timeout => 100
                           , discovery_interval => 100
                           , sync_timeout => 100
+                          , boot_diagnostic_interval => 1000
                           }
                  end
         }}

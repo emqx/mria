@@ -186,6 +186,7 @@ wait_for_shards(Shards, Timeout) ->
 ensure_shard(Shard) ->
     ensure_shard(Shard, undefined).
 
+%% RunLevel: the shard is up when the node enters this run level
 -spec ensure_shard(shard(), maybe_run_level()) -> ok.
 ensure_shard(?LOCAL_CONTENT_SHARD, _MaybeRunLevel) ->
     ok;

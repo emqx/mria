@@ -127,6 +127,7 @@ init({ParentSup, Shard, Upstream, MaybeRunLevel}) ->
                                     , shard  => Shard
                                     }),
     {ok, IsMerge} = mria_schema:is_merge_shard(Shard),
+    mria_status:maybe_set_barrier(Shard, IsMerge, MaybeRunLevel),
     ?tp(info, "starting_rlog_shard", #{shard => Shard, upstream => Upstream, merge => IsMerge}),
     ?tp(rlog_replica_start,
         #{ node => node()
@@ -140,7 +141,7 @@ init({ParentSup, Shard, Upstream, MaybeRunLevel}) ->
           },
     {ok, ?disconnected, D}.
 
--spec handle_event(gen_statem:event_type(), _EventContent, state(), data()) -> fsm_result().
+-spec handle_event(gen_statem:event_type() | enter, _EventContent, state(), data()) -> fsm_result().
 %% Main loop:
 handle_event(info, Tx = #entry{}, State, D) ->
     handle_tlog_entry(State, Tx, D);
@@ -287,6 +288,7 @@ initiate_bootstrap(D) ->
     ReplayqMemOnly = application:get_env(mria, rlog_replayq_mem_only, true),
     ReplayqBaseDir = application:get_env(mria, rlog_replayq_dir, "/tmp/rlog"),
     ReplayqExtraOpts = application:get_env(mria, rlog_replayq_options, #{}),
+    mria_schema:wait_for_tables(mria_schema:tables_of_shard(Shard)),
     Q = replayq:open(ReplayqExtraOpts
                      #{ mem_only => ReplayqMemOnly
                       , sizer    => fun(_) -> 1 end
