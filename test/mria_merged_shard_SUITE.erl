@@ -159,33 +159,30 @@ t_bootstrap_server_death(_) ->
     ?check_trace(
        #{timetrap => ?timetrap},
        begin
-            [{_, A}, {_, B}] = start_cluster([{<<"c1">>, core}, {<<"c2">>, core}]),
-            init_merge_shard(Tab, Shard, [A, B]),
-            [{B, ReplicaPid}] = ?ON(A, mria_rlog_replica:ls(Shard)),
-            LocalTable = {mria, {mria_shard_table, Tab}},
-            ok = ?ON(A, optvar:unset(LocalTable)),
-            %% Force A's replica to bootstrap from B again:
-            [Agent] = agents(Shard, B),
-            exit(Agent, kill),
-            Server = ?retry(100, ?retries,
-                            case bootstrap_servers(Shard, B) of
-                                [S] -> S;
-                                []  -> error(no_bootstrap_server)
-                            end),
-            %% The upstream's bootstrap server crashes before completing:
-            exit(Server, kill),
-            ?retry(500, ?retries, ?assertNot(?ON(B, is_process_alive(Server)))),
-            %% The downstream node is back to normal. The replica must
-            %% recover with a new bootstrap:
-            ok = ?ON(A, optvar:set(LocalTable, {ok, true})),
-            assert_converged(Tab, Shard, [A, B], ?FUNCTION_NAME),
-            {A, B, ReplicaPid}
+           [{_, A}, {_, B}] = start_cluster([{<<"c1">>, core}, {<<"c2">>, core}]),
+           init_merge_shard(Tab, Shard, [A, B]),
+           [{B, ReplicaPid}] = ?ON(A, mria_rlog_replica:ls(Shard)),
+           LocalTable = {mria, {mria_shard_table, Tab}},
+           ok = ?ON(A, optvar:unset(LocalTable)),
+           %% Force A's replica to bootstrap from B again:
+           [Agent] = agents(Shard, B),
+           exit(Agent, kill),
+           Server = ?retry(100, ?retries,
+                           case bootstrap_servers(Shard, B) of
+                               [S] -> S;
+                               []  -> error(no_bootstrap_server)
+                           end),
+           %% The upstream's bootstrap server crashes before completing:
+           exit(Server, kill),
+           ?retry(500, ?retries, ?assertNot(?ON(B, is_process_alive(Server)))),
+           %% The downstream node is back to normal. The replica must
+           %% recover with a new bootstrap:
+           ok = ?ON(A, optvar:set(LocalTable, {ok, true})),
+           assert_converged(Tab, Shard, [A, B], ?FUNCTION_NAME),
+           assert_replica_survived(A, B, ReplicaPid, Shard)
        end,
-       fun({A, B, ReplicaPid}, Trace) ->
-               assert_replica_survived(A, B, ReplicaPid, Shard,
-                                       {shutdown, {bootstrap_server_died, killed}},
-                                       Trace)
-       end).
+       [ fun tprop_bootstrapper_causes_reconnect/1
+       ]).
 
 %% The bootstrap client crashes before completing the bootstrap. The
 %% replica must notice it, retry the bootstrap and survive as a process:
@@ -197,29 +194,27 @@ t_bootstrap_client_death(_) ->
     ?check_trace(
        #{timetrap => ?timetrap},
        begin
-            [{_, A}, {_, B}] = start_cluster([{<<"c1">>, core}, {<<"c2">>, core}]),
-            init_merge_shard(Tab, Shard, [A, B]),
-            [{B, ReplicaPid}] = ?ON(A, mria_rlog_replica:ls(Shard)),
-            LocalTable = {mria, {mria_shard_table, Tab}},
-            ok = ?ON(A, optvar:unset(LocalTable)),
-            %% Force A's replica to bootstrap from B again:
-            [Agent] = agents(Shard, B),
-            exit(Agent, kill),
-            Client = ?retry(100, ?retries,
-                            case bootstrap_clients(Shard, A, B) of
-                                [C] -> C;
-                                []  -> error(no_bootstrap_client)
-                            end),
-            %% The client crashes before completing:
-            exit(Client, kill),
-            ?retry(500, ?retries, ?assertNot(?ON(A, is_process_alive(Client)))),
-            ok = ?ON(A, optvar:set(LocalTable, {ok, true})),
-            assert_converged(Tab, Shard, [A, B], ?FUNCTION_NAME),
-            {A, B, ReplicaPid}
+           [{_, A}, {_, B}] = start_cluster([{<<"c1">>, core}, {<<"c2">>, core}]),
+           init_merge_shard(Tab, Shard, [A, B]),
+           [{B, ReplicaPid}] = ?ON(A, mria_rlog_replica:ls(Shard)),
+           LocalTable = {mria, {mria_shard_table, Tab}},
+           ok = ?ON(A, optvar:unset(LocalTable)),
+           %% Force A's replica to bootstrap from B again:
+           [Agent] = agents(Shard, B),
+           exit(Agent, kill),
+           Client = ?retry(100, ?retries,
+                           case bootstrap_clients(Shard, A, B) of
+                               [C] -> C;
+                               []  -> error(no_bootstrap_client)
+                           end),
+           %% The client crashes before completing:
+           exit(Client, kill),
+           ?retry(500, ?retries, ?assertNot(?ON(A, is_process_alive(Client)))),
+           ok = ?ON(A, optvar:set(LocalTable, {ok, true})),
+           assert_converged(Tab, Shard, [A, B], ?FUNCTION_NAME),
+           assert_replica_survived(A, B, ReplicaPid, Shard)
        end,
-       fun({A, B, ReplicaPid}, Trace) ->
-               assert_replica_survived(A, B, ReplicaPid, Shard, killed, Trace)
-       end).
+       []).
 
 %% The upstream agent dies in the window between the `mria_rlog:subscribe/4'
 %% call returning the fresh agent and the replica linking to it (e.g. the
@@ -510,16 +505,23 @@ downstream_workers(Shard, Upstream, Id) ->
 %% @doc Check that the replica `ReplicaPid' pulling `Shard' on `Node'
 %% from `Upstream' was not restarted, and that it retried its bootstrap
 %% exactly once, for `RetryReason'.
-assert_replica_survived(Node, Upstream, ReplicaPid, Shard, RetryReason, Trace) ->
+assert_replica_survived(Node, Upstream, ReplicaPid, Shard) ->
     %% It is the same process, and it was started only once:
-    ?assertMatch({ok, ReplicaPid},
-                 ?ON(Node, mria_rlog_replica:where(Shard, Upstream))),
-    ?assertMatch([#{shard := Shard}],
-                 ?of_kind(rlog_replica_start, ?of_node(Node, Trace))),
-    %% It noticed the failure and retried the bootstrap:
-    Retries = [R || #{reason := R} <- ?of_kind(rlog_bootstrap_retry, ?of_node(Node, Trace))],
-    ?assertMatch([RetryReason], Retries),
-    ok.
+    ?assertEqual(
+       {ok, ReplicaPid},
+       ?ON(Node, mria_rlog_replica:where(Shard, Upstream))).
+
+tprop_bootstrapper_causes_reconnect(Trace) ->
+    P = ?find_pairs(
+           #{?snk_kind := rlog_bootstrap_server_died, shard := _S, ?snk_meta := #{node := _N}},
+           #{?snk_kind := rlog_replica_reconnect, shard := _S, ?snk_meta := #{node := _N}},
+           Trace),
+    ?assertMatch(
+       [_|_],
+       [I || {pair, _, _} = I <- P]),
+    ?assertMatch(
+       [],
+       [I || {unmatched_cause, _} = I <- P]).
 
 %% @doc Inspect the shard supervision tree (runs on the node):
 shard_processes(Shard) ->

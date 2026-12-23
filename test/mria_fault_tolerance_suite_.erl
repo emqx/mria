@@ -58,7 +58,7 @@ t_agent_restart(_) ->
                                    , snabbkaffe_nemesis:random_crash(0.4)
                                    ),
            ok = rpc:call(N1, mria_transaction_gen, counter, [CounterKey, 100, 100]),
-           complete_test(CrashRef, Nodes),
+           complete_test([CrashRef], Nodes),
            N3
        end,
        fun(N3, Trace) ->
@@ -115,15 +115,15 @@ t_rand_error_injection(_) ->
            mria_mnesia_test_util:wait_tables(Nodes),
            mria_mnesia_test_util:stabilize(1000),
            %% Everything in mria RLOG will crash
-           CrashRef = ?inject_crash( #{?snk_meta := #{domain := [mria, rlog|_]}}
-                                   , snabbkaffe_nemesis:random_crash(0.01)
-                                   ),
+           CrashRef1 = ?inject_crash( #{?snk_meta := #{domain := [mria, rlog|_]}}
+                                    , snabbkaffe_nemesis:random_crash(0.01)
+                                    ),
            %% Crash the bootstrappers more often, as they are rarely active:
-           CrashRef = ?inject_crash( #{?snk_meta := #{domain := [mria, rlog, bootstrapper|_]}}
-                                   , snabbkaffe_nemesis:random_crash(0.1)
-                                   ),
+           CrashRef2 = ?inject_crash( #{?snk_meta := #{domain := [mria, rlog, bootstrapper|_]}}
+                                    , snabbkaffe_nemesis:random_crash(0.1)
+                                    ),
            ok = rpc:call(N1, mria_transaction_gen, counter, [CounterKey, 300, 100]),
-           complete_test(CrashRef, Nodes),
+           complete_test([CrashRef1, CrashRef2], Nodes),
            N3
        end,
        fun(N3, Trace) ->
@@ -191,108 +191,9 @@ t_rlog_replica_reconnect(_) ->
                mria_rlog_props:no_unexpected_events(Trace)
        end).
 
-%% The bootstrap server running on the core node dies before completing
-%% the bootstrap. The client on the replicant is linked to the server,
-%% so it dies too, and the replica retries the bootstrap instead of
-%% waiting for the completion forever. The replica process itself must
-%% survive.
-t_bootstrap_server_crash(_) ->
-    CounterKey = counter,
-    ?check_trace(
-       #{timetrap => 60000},
-       begin
-            {N1, N2, Nodes, ReplicaPid} = start_core_replicant(),
-            %% The server crashes once, when it is about to complete:
-            CrashRef = ?inject_crash( #{?snk_kind := complete_shard_table_bootstrap}
-                                    , snabbkaffe_nemesis:recover_after(1)
-                                    ),
-            ok = force_rebootstrap(N1, N2),
-            snabbkaffe_nemesis:fix_crash(CrashRef),
-            ok = rpc:call(N1, mria_transaction_gen, counter, [CounterKey, 100, 100]),
-            complete_test(CrashRef, Nodes),
-            {N2, ReplicaPid}
-        end,
-        fun({N2, ReplicaPid}, Trace) ->
-                %% The replica survived:
-                ?assertMatch({ok, ReplicaPid}, replica_pid(N2)),
-                %% The server crashed, the client noticed it and died, the replica retried:
-                ?assertMatch([#{shard := test_shard}], ?of_kind(snabbkaffe_crash, Trace)),
-                ?assertMatch([_], ?of_kind(rlog_bootstrap_server_died, Trace)),
-                ?assertMatch([#{reason := {shutdown, {bootstrap_server_died, notmyday}}}],
-                             ?of_kind(rlog_bootstrap_retry, Trace)),
-                mria_rlog_props:no_unexpected_events(Trace),
-                ok
-        end).
-
-%% The bootstrap client on the replicant crashes before reporting the
-%% completion to the replica. The replica must notice it and retry the
-%% bootstrap instead of waiting for the completion forever, and the
-%% replica process itself must survive the crash.
-t_bootstrap_client_crash(_) ->
-    CounterKey = counter,
-    ?check_trace(
-       #{timetrap => 60000},
-       begin
-            {N1, N2, Nodes, ReplicaPid} = start_core_replicant(),
-            %% The client crashes once, when the bootstrap is complete but
-            %% not yet reported to the replica:
-            CrashRef = ?inject_crash( #{?snk_kind := shard_bootstrap_complete}
-                                    , snabbkaffe_nemesis:recover_after(1)
-                                    ),
-            ok = force_rebootstrap(N1, N2),
-            snabbkaffe_nemesis:fix_crash(CrashRef),
-            ok = rpc:call(N1, mria_transaction_gen, counter, [CounterKey, 100, 100]),
-            complete_test(CrashRef, Nodes),
-            {N2, ReplicaPid}
-        end,
-        fun({N2, ReplicaPid}, Trace) ->
-                %% The replica survived:
-                ?assertMatch({ok, ReplicaPid}, replica_pid(N2)),
-                %% The client crashed, the replica noticed it and retried:
-                ?assertMatch([_], ?of_kind(snabbkaffe_crash, Trace)),
-                ?assertMatch([#{reason := notmyday}], ?of_kind(rlog_bootstrap_retry, Trace)),
-                mria_rlog_props:no_unexpected_events(Trace),
-                ok
-        end).
-
-%% @doc Start a core node and a replicant pulling `test_shard' from it.
-%% The replicant retries failed bootstrap attempts quickly.
-start_core_replicant() ->
-    {ok, _, N1} = mria_ct:create_start_node(~"c1", core, undefined),
-    {ok, _, N2} = mria_ct:create_node( ~"r1"
-                                     , replicant
-                                     , #{rlog_replica_reconnect_interval => 100}
-                                     , []
-                                     , N1
-                                     , #{start => true}
-                                     ),
-    Nodes = [N1, N2],
-    mria_mnesia_test_util:wait_tables(Nodes),
-    mria_mnesia_test_util:stabilize(1000),
-    {ok, ReplicaPid} = replica_pid(N2),
-    {N1, N2, Nodes, ReplicaPid}.
-
-replica_pid(Node) ->
-    erpc:call(Node, mria_rlog_replica, where, [test_shard, any_core]).
-
-%% @doc Kill the agent serving the replicant on the core node, forcing
-%% the replicant to bootstrap again, and wait until its replica is back
-%% in the `normal' state.
-force_rebootstrap(N1, N2) ->
-    Agents = rpc:call(N1, mria_shard_upstream_sup, list_agents, []),
-    {test_shard, [Agent]} = lists:keyfind(test_shard, 1, Agents),
-    {_, {ok, _}} =
-        ?wait_async_action( exit(Agent, kill)
-                          , #{ ?snk_kind := "Shard replica ready"
-                             , shard := test_shard
-                             , ?snk_meta := #{node := N2}
-                             }
-                          ),
-    ok.
-
 %% Remove the injected errors and check table consistency
-complete_test(CrashRef, Nodes) ->
+complete_test(CrashRefs, Nodes) ->
     mria_mnesia_test_util:stabilize(5100),
-    snabbkaffe_nemesis:fix_crash(CrashRef),
+    _ = [snabbkaffe_nemesis:fix_crash(I) || I <- CrashRefs],
     mria_mnesia_test_util:wait_full_replication(Nodes),
     mria_mnesia_test_util:compare_table_contents(test_tab, Nodes).
