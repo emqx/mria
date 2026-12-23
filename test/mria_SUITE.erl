@@ -2660,6 +2660,116 @@ t_replicant_create_table_stopping(_) ->
        end,
        []).
 
+%% This testcase verifies that shard lag metric doesn't become negative after restart of a core node.
+t_shard_lag(_) ->
+    Tab = ?FUNCTION_NAME,
+    Shard = ?FUNCTION_NAME,
+    ?check_trace(
+       #{timetrap => ?timetrap},
+       begin
+           {ok, S1, N1} = mria_ct:create_start_node(~"c1", core, undefined),
+           {ok, _S2, N2} = mria_ct:create_node(
+                             ~"r1",
+                             replicant,
+                             #{rlog_replica_reconnect_interval => 100},
+                             [],
+                             N1,
+                             #{start => true}),
+           Nodes = [N1, N2],
+           CreateTable = fun(Node) ->
+                                 ?assertMatch(
+                                    ok,
+                                    ?ON(Node,
+                                        begin
+                                            mria:create_table(Tab, [{type, set}, {rlog_shard, Shard}]),
+                                            mria:wait_for_tables([Tab])
+                                        end))
+                         end,
+           [CreateTable(N) || N <- Nodes],
+           assert_lag(Shard, N2, 0),
+           %% 1. Pause replicant - lag should become positive:
+           ?force_ordering(
+              #{?snk_kind := test_stage1},
+              #{?snk_kind := importer_worker_import_batch}),
+           ?ON(N1, mria:dirty_write({Tab, 1, 1})),
+           assert_lag(Shard, N2, 1),
+           ?tp(notice, test_stage1, #{}),
+           assert_lag(Shard, N2, 0),
+           %% 2. Restart core:
+           ok = familiar:stop_site(S1),
+           {ok, N1} = familiar:start_site(S1),
+           mria_mnesia_test_util:stabilize(1000),
+           CreateTable(N1),
+           mria_mnesia_test_util:stabilize(1000),
+           assert_lag(Shard, N2, 0)
+       end,
+       []).
+
+%% This testcase verifies that the shard lag is 0 after the replicant
+%% receives transactions during bootstrap.
+t_shard_lag_bootstrap(_) ->
+    Tab = ?FUNCTION_NAME,
+    Shard = ?FUNCTION_NAME,
+    NWrites = 10,
+    ?check_trace(
+       #{timetrap => ?timetrap},
+       begin
+           {ok, S1, N1} = mria_ct:create_start_node(~"c1", core, undefined),
+           {ok, _S2, N2} = mria_ct:create_node(
+                             ~"r1",
+                             replicant,
+                             #{rlog_replica_reconnect_interval => 100},
+                             [],
+                             N1,
+                             #{start => true}),
+           CreateTable = fun(Node) ->
+                                 ?assertMatch(
+                                    ok,
+                                    ?ON(Node,
+                                        begin
+                                            mria:create_table(Tab, [{type, set}, {rlog_shard, Shard}]),
+                                            mria:wait_for_tables([Tab])
+                                        end))
+                         end,
+           [CreateTable(N) || N <- [N1, N2]],
+           assert_lag(Shard, N2, 0),
+           %% Hold the end of the next bootstrap until the writes are done:
+           ?force_ordering(
+              #{?snk_kind := test_writes_done},
+              #{?snk_kind := shard_bootstrap_complete}),
+           %% Restart the core, so the replicant bootstraps again:
+           ok = familiar:stop_site(S1),
+           {ok, N1} = familiar:start_site(S1),
+           mria_mnesia_test_util:stabilize(1000),
+           ?assertMatch(
+              {_, {ok, _}},
+              ?wait_async_action(
+                 CreateTable(N1),
+                 #{?snk_kind := state_change, to := bootstrap, shard := S} when S =:= Shard,
+                 10_000)),
+           %% The replica buffers these transactions during bootstrap:
+           ?assertMatch(
+              {_, {ok, _}},
+              ?wait_async_action(
+                 [?ON(N1, mria:dirty_write({Tab, I, I})) || I <- lists:seq(1, NWrites)],
+                 #{ ?snk_kind := rlog_replica_store_trans
+                  , transaction := [{write, T, {T, K, _}}]
+                  } when T =:= Tab andalso K =:= NWrites,
+                 10_000)),
+           ?assertMatch(
+              {_, {ok, _}},
+              ?wait_async_action(
+                 ?tp(notice, test_writes_done, #{}),
+                 #{?snk_kind := state_change, to := normal, shard := S} when S =:= Shard,
+                 10_000)),
+           assert_lag(Shard, N2, 0)
+       end,
+       []).
+
+assert_lag(Shard, Node, N) ->
+    ?retry(100, 10,
+           ?assertEqual(N, ?ON(Node, mria_status:get_shard_lag(Shard)))).
+
 get_preferred_core_node(Shard, Replicant) ->
     ?ON(Replicant,
         begin
