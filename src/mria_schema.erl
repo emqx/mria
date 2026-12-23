@@ -506,6 +506,18 @@ apply_schema_op( #?schema{mnesia_table = Table, storage = Storage, shard = Shard
                 State
             else
                 Other ->
+                    %% TODO: A failure to create the local copy of a table
+                    %% is never retried: the node permanently lacks the
+                    %% table until it is restarted. For a merge shard this
+                    %% also takes the node's upstream down for the whole
+                    %% cluster the next time its shard server starts (see
+                    %% `mria_rlog_server:post_init/1'), since the server
+                    %% waits for the local tables forever, the peers'
+                    %% replicas freeze in `mria_rlog:subscribe/4' (their
+                    %% RPCs have no timeout), and the node's own bootstrap
+                    %% clients block in `ensure_local_table/1'. Consider
+                    %% retrying the operation, or making the waiting sides
+                    %% give up after a timeout.
                     ?tp(critical, mria_failed_to_create_table,
                         #{ table => Table
                          , storage => Storage

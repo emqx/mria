@@ -57,11 +57,15 @@ restart_bootstrapper_sup(SupPid) ->
 %% @doc Return the list of agents for all shards
 -spec list_agents() -> [{mria_rlog:shard(), [pid()]}].
 list_agents() ->
-    lists:map(
+    lists:filtermap(
       fun({Shard, Pid, _, _}) ->
-              [AgentSupPid] = [P || {agent, P, supervisor, _} <- supervisor:which_children(Pid)],
-              Agents = [P || {_, P, _, _} <- supervisor:which_children(AgentSupPid)],
-              {Shard, Agents}
+              maybe
+                  [AgentSupPid] ?= [P || {agent, P, supervisor, _} <- supervisor:which_children(Pid)],
+                  Agents = [P || {_, P, _, _} <- supervisor:which_children(AgentSupPid)],
+                  {true, {Shard, Agents}}
+              else
+                  _ -> false
+              end
       end,
       supervisor:which_children(mria_shards_sup)).
 

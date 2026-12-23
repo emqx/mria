@@ -58,7 +58,7 @@ t_agent_restart(_) ->
                                    , snabbkaffe_nemesis:random_crash(0.4)
                                    ),
            ok = rpc:call(N1, mria_transaction_gen, counter, [CounterKey, 100, 100]),
-           complete_test(CrashRef, Nodes),
+           complete_test([CrashRef], Nodes),
            N3
        end,
        fun(N3, Trace) ->
@@ -115,11 +115,15 @@ t_rand_error_injection(_) ->
            mria_mnesia_test_util:wait_tables(Nodes),
            mria_mnesia_test_util:stabilize(1000),
            %% Everything in mria RLOG will crash
-           CrashRef = ?inject_crash( #{?snk_meta := #{domain := [mria, rlog|_]}}
-                                   , snabbkaffe_nemesis:random_crash(0.01)
-                                   ),
+           CrashRef1 = ?inject_crash( #{?snk_meta := #{domain := [mria, rlog|_]}}
+                                    , snabbkaffe_nemesis:random_crash(0.01)
+                                    ),
+           %% Crash the bootstrappers more often, as they are rarely active:
+           CrashRef2 = ?inject_crash( #{?snk_meta := #{domain := [mria, rlog, bootstrapper|_]}}
+                                    , snabbkaffe_nemesis:random_crash(0.1)
+                                    ),
            ok = rpc:call(N1, mria_transaction_gen, counter, [CounterKey, 300, 100]),
-           complete_test(CrashRef, Nodes),
+           complete_test([CrashRef1, CrashRef2], Nodes),
            N3
        end,
        fun(N3, Trace) ->
@@ -188,8 +192,8 @@ t_rlog_replica_reconnect(_) ->
        end).
 
 %% Remove the injected errors and check table consistency
-complete_test(CrashRef, Nodes) ->
+complete_test(CrashRefs, Nodes) ->
     mria_mnesia_test_util:stabilize(5100),
-    snabbkaffe_nemesis:fix_crash(CrashRef),
+    _ = [snabbkaffe_nemesis:fix_crash(I) || I <- CrashRefs],
     mria_mnesia_test_util:wait_full_replication(Nodes),
     mria_mnesia_test_util:compare_table_contents(test_tab, Nodes).

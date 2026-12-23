@@ -61,9 +61,21 @@ ensure_downstream(Shard, Upstream) ->
             Err
     end.
 
+%% @doc Stop the downstream that replicates `Shard' from `Upstream'.
+%%
+%% `Pid' is either the `mria_rlog_replica' worker process, as returned
+%% by `mria_rlog_replica:ls/1', or its parent `mria_shard_downstream_sup'
+%% process. Only the latter is a child of the downstream supervisor, so
+%% the worker PID has to be mapped to it before terminating the child
+%% (see https://github.com/emqx/mria/issues/232).
 -spec stop_downstream(mria_rlog:shard(), mria_rlog_replica:upstream() | pid()) -> ok | {error, not_found}.
 stop_downstream(Shard, Pid) when is_pid(Pid) ->
-    supervisor:terminate_child(?via(Shard), Pid);
+    case downstream_sup(Shard, Pid) of
+        {ok, SupPid} ->
+            supervisor:terminate_child(?via(Shard), SupPid);
+        undefined ->
+            {error, not_found}
+    end;
 stop_downstream(Shard, Upstream) ->
     case mria_rlog_replica:where(Shard, Upstream) of
         {ok, Pid} ->
@@ -129,3 +141,24 @@ start_link_downstream_sup(Shard, MaybeRunLevel) ->
 -spec start_downstream(mria_rlog:shard(), mria_rlog:maybe_run_level(), mria_rlog_replica:upstream()) -> {ok, pid()} | {error, _}.
 start_downstream(Shard, MaybeRunLevel, Upstream) ->
     mria_shard_downstream_sup:start_link(Shard, Upstream, MaybeRunLevel).
+
+%%================================================================================
+%% Internal functions
+%%================================================================================
+
+%% @doc Find the `mria_shard_downstream_sup' child of the shard's downstream
+%% supervisor that is `Pid' itself or the parent of `Pid'.
+-spec downstream_sup(mria_rlog:shard(), pid()) -> {ok, pid()} | undefined.
+downstream_sup(Shard, Pid) ->
+    %% Children of a `simple_one_for_one' supervisor have no IDs:
+    Children = [SupPid || {_, SupPid, supervisor, _} <- supervisor:which_children(?via(Shard)),
+                          is_pid(SupPid)],
+    case [SupPid || SupPid <- Children, is_downstream_sup_of(SupPid, Pid)] of
+        [SupPid] -> {ok, SupPid};
+        []       -> undefined
+    end.
+
+%% @doc Check if `SupPid' is `Pid' itself or the supervisor of `Pid'
+-spec is_downstream_sup_of(pid(), pid()) -> boolean().
+is_downstream_sup_of(SupPid, Pid) ->
+    SupPid =:= Pid orelse lists:keymember(Pid, 2, supervisor:which_children(SupPid)).

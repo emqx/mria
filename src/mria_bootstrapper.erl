@@ -126,6 +126,10 @@ init({client, Shard, RemoteNode, Parent}) ->
                                  }),
     mria_status:notify_replicant_bootstrap_start(Shard),
     {ok, Pid} = mria_rlog_server:bootstrap_me(RemoteNode, Shard),
+    %% The client must not outlive the bootstrap server: otherwise it
+    %% would wait for the completion message forever, and so would the
+    %% replica:
+    link(Pid),
     {ok, IsMerge} = mria_schema:is_merge_shard(Shard),
     {ok, #client{ parent         = Parent
                 , shard          = Shard
@@ -135,6 +139,24 @@ init({client, Shard, RemoteNode, Parent}) ->
 
 handle_info(loop, St = #server{}) ->
     server_loop(St);
+%% The client is linked to the bootstrap server, so it notices when the
+%% server dies before completing the bootstrap:
+handle_info({'EXIT', Server, Reason}, St = #client{server = Server, shard = Shard}) ->
+    ?tp(warning, rlog_bootstrap_server_died,
+        #{ shard => Shard
+         , reason => Reason
+         }),
+    {stop, {shutdown, {bootstrap_server_died, Reason}}, St};
+%% Symmetrically, the server notices the death of its client:
+handle_info({'EXIT', Client, Reason}, St = #server{subscriber = {_, Client}, shard = Shard}) ->
+    ?tp(warning, rlog_bootstrap_client_died,
+        #{ shard => Shard
+         , reason => Reason
+         }),
+    {stop, {shutdown, {subscriber_died, Reason}}, St};
+%% The replica links to the client, so the client does not outlive it:
+handle_info({'EXIT', Parent, Reason}, St = #client{parent = Parent}) ->
+    {stop, Reason, St};
 handle_info(Info, St) ->
     ?unexpected_event_tp(#{info => Info, state => St}),
     {noreply, St}.
