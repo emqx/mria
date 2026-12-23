@@ -145,8 +145,9 @@ handle_event(info, Tx = #entry{}, State, D) ->
 handle_event(info, Ack = #imported{}, State, D) ->
     handle_importer_ack(State, Ack, D);
 %% Events specific to `disconnected' state:
-handle_event(enter, OldState, ?disconnected, D) ->
+handle_event(enter, OldState, ?disconnected, D = #d{parent_sup = Sup}) ->
     handle_state_trans(OldState, ?disconnected, D),
+    mria_shard_downstream_sup:stop_importer_worker(Sup),
     initiate_reconnect(D);
 handle_event(state_timeout, ?reconnect, ?disconnected, D) ->
     handle_reconnect(D);
@@ -563,8 +564,10 @@ close_replayq(D = #d{replayq = RQ}) ->
 
 ensure_importer_worker(D = #d{importer_worker = Pid}) when is_pid(Pid) ->
     D;
-ensure_importer_worker(D = #d{shard = Shard, parent_sup = Parent, next_batch_seqno = SeqNo, upstream = Upstream, is_merge_shard = IsMerge}) ->
-    Pid = mria_shard_downstream_sup:start_importer_worker(Parent, Shard, Upstream, IsMerge, SeqNo),
+ensure_importer_worker(D = #d{shard = Shard, parent_sup = Parent, next_batch_seqno = SeqNo, upstream = Upstream, is_merge_shard = IsMerge, replayq = Q}) ->
+    %% `next_batch_seqno' already counts the transactions in the replayq.
+    %% The importer counts them again when it imports them.
+    Pid = mria_shard_downstream_sup:start_importer_worker(Parent, Shard, Upstream, IsMerge, SeqNo - replayq:count(Q)),
     D#d{importer_worker = Pid}.
 
 flush_importer_acks(Ref) ->
