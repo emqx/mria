@@ -21,7 +21,7 @@
 -behaviour(gen_statem).
 
 %% API:
--export([start_link/3, where/2, ls/1, clean_merge_table/2]).
+-export([start_link/3, where/2, ls/1, clean_merge_table/2, perform_autoclean/2]).
 
 %% gen_statem callbacks:
 -export([init/1, terminate/3, code_change/4, callback_mode/0, handle_event/4, format_status/1]).
@@ -108,6 +108,14 @@ clean_merge_table(Table, Node) ->
     MS = [{Head, [{'==', Operand, Node}], [true]}
           || #{match := Head, owner := Operand} <- Pattern],
     _ = ets:select_delete(Table, MS),
+    ok.
+
+%% @doc Delete the upstream's records from the tables with `auto_clean' option
+-spec perform_autoclean(mria_rlog:shard(), node()) -> ok.
+perform_autoclean(Shard, Upstream) ->
+    [clean_merge_table(Table, Upstream)
+     || Table <- mria_schema:tables_of_shard(Shard),
+        mria_schema:get_merged_table_auto_clean(Table)],
     ok.
 
 %%================================================================================
@@ -627,12 +635,6 @@ flush_importer_acks(Ref) ->
         #imported{ref = Ref} -> ok
     after 0 -> ok
     end.
-
-perform_autoclean(Shard, Upstream) ->
-    [clean_merge_table(Table, Upstream)
-     || Table <- mria_schema:tables_of_shard(Shard),
-        mria_schema:get_merged_table_auto_clean(Table)],
-    ok.
 
 -spec broadcast_status_event(mria_rlog:shard(), state()) -> ok.
 broadcast_status_event(Shard, Status) ->
