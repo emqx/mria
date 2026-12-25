@@ -194,7 +194,8 @@ wait_running(Node, Timeout) ->
 
 stop_slave(Node) ->
     rpc(Node, mria, stop, []),
-    ok = cover:stop([Node]),
+    %% Stopping cover on a node that does not run it hangs:
+    [ok = cover:stop([Node]) || lists:member(Node, cover:which_nodes())],
     rpc(Node, application, stop, [gen_rpc]), %% Avoid "connection refused" errors
     mnesia:delete_schema([Node]),
     slave:stop(Node).

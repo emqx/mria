@@ -126,6 +126,9 @@ init({client, Shard, RemoteNode, Parent}) ->
                                  }),
     mria_status:notify_replicant_bootstrap_start(Shard),
     {ok, Pid} = mria_rlog_server:bootstrap_me(RemoteNode, Shard),
+    %% The client must not outlive the server. Otherwise it waits for
+    %% the completion message forever, and so does the replica:
+    link(Pid),
     {ok, IsMerge} = mria_schema:is_merge_shard(Shard),
     {ok, #client{ parent         = Parent
                 , shard          = Shard
@@ -135,6 +138,25 @@ init({client, Shard, RemoteNode, Parent}) ->
 
 handle_info(loop, St = #server{}) ->
     server_loop(St);
+%% The server died before completing the bootstrap:
+handle_info({'EXIT', Server, Reason}, St = #client{server = Server, shard = Shard}) ->
+    ?tp(warning, rlog_bootstrap_server_died,
+        #{ shard  => Shard
+         , server => Server
+         , reason => Reason
+         }),
+    {stop, {shutdown, {bootstrap_server_died, Reason}}, St};
+%% The replica died:
+handle_info({'EXIT', Parent, Reason}, St = #client{parent = Parent}) ->
+    {stop, {shutdown, {replica_died, Reason}}, St};
+%% The client died before completing the bootstrap:
+handle_info({'EXIT', Client, Reason}, St = #server{subscriber = {_, Client}, shard = Shard}) ->
+    ?tp(info, rlog_bootstrap_client_died,
+        #{ shard  => Shard
+         , client => Client
+         , reason => Reason
+         }),
+    {stop, {shutdown, {subscriber_died, Reason}}, St};
 handle_info(Info, St) ->
     ?unexpected_event_tp(#{info => Info, state => St}),
     {noreply, St}.
@@ -171,12 +193,12 @@ terminate(_Reason, St = #client{}) ->
 %% Internal functions
 %%================================================================================
 
--spec push_records(mria_lib:subscriber(), mria:table(), Commands) -> ok | {badrpc, _}
+-spec push_records(mria_lib:subscriber(), mria:table(), Commands) -> ok | {badrpc | badtcp, _}
               when Commands :: [tuple()] | ?clear_table | ?clear_table(node()).
 push_records(Subscriber, Table, Records) ->
     push_batch(Subscriber, {self(), Table, Records}).
 
--spec push_batch(mria_lib:subscriber(), batch()) -> ok | {badrpc, _}.
+-spec push_batch(mria_lib:subscriber(), batch()) -> ok | {badrpc | badtcp, _}.
 push_batch({Node, Pid}, Batch = {_, _, _}) ->
     mria_lib:rpc_call_nothrow(Node, ?MODULE, do_push_batch, [Pid, Batch]).
 
@@ -226,13 +248,14 @@ server_loop(St0 = #server{tables = [Table|Rest], subscriber = Subscriber, iterat
             case push_records(Subscriber, Table, Records) of
                 ok ->
                     noreply(St);
-                {badrpc, Err} ->
+                Err -> % {badrpc, _} or {badtcp, _}
                     ?tp(debug, "Failed to push batch",
                         #{ subscriber => Subscriber
                          , reason     => Err
                          , shard      => Shard
                          }),
-                    {stop, normal, St}
+                    %% The client is linked, it logs the reason:
+                    {stop, {shutdown, {push_batch_failed, Err}}, St}
             end
     end.
 

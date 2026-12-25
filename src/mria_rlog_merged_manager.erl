@@ -98,7 +98,14 @@ manage_workers(S = #s{shard = Shard}) ->
     [?tp_span(
         debug, mria_merged_stop_downstream,
         #{shard => Shard, upstream => Node},
-        mria_shard_merged_sup:stop_downstream(Shard, Pid))
+        stop_downstream(Shard, Node, Pid))
      || {Node, Pid} <- Workers,
         not lists:member(Node, Nodes)],
     S.
+
+stop_downstream(Shard, Node, Pid) ->
+    Result = mria_shard_merged_sup:stop_downstream(Shard, Pid),
+    %% The replica cleans the tables when it loses the upstream, but it
+    %% could be stopped before that:
+    mria_rlog_replica:perform_autoclean(Shard, Node),
+    Result.
