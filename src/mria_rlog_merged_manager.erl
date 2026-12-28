@@ -64,7 +64,7 @@ handle_cast(_Cast, S) ->
 
 handle_info({'EXIT', _, shutdown}, S) ->
     {stop, shutdown, S};
-handle_info({Ref, Event, _Pids}, S = #s{pg_ref = Ref}) when Event =:= join; Event =:= leave ->
+handle_info({Ref, Event, _Group, _Pids}, S = #s{pg_ref = Ref}) when Event =:= join; Event =:= leave ->
     {noreply, manage_workers(S)};
 handle_info(poll, S) ->
     {noreply, manage_workers(S)};
