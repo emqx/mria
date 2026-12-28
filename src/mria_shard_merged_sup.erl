@@ -58,8 +58,17 @@ ensure_downstream(Shard, Upstream) ->
     end.
 
 -spec stop_downstream(mria_rlog:shard(), mria_rlog_replica:upstream() | pid()) -> ok | {error, not_found}.
-stop_downstream(Shard, Pid) when is_pid(Pid) ->
-    supervisor:terminate_child(?via(Shard), Pid);
+stop_downstream(Shard, Replica) when is_pid(Replica) ->
+    %% Children of the supervisor are `mria_shard_downstream_sup'
+    %% processes, i.e. parents of the replicas. Don't look for the
+    %% parent using `supervisor:which_children': it blocks while any of
+    %% the downstreams is waiting for its upstream.
+    case process_info(Replica, parent) of
+        {parent, DownstreamSup} when is_pid(DownstreamSup) ->
+            supervisor:terminate_child(?via(Shard), DownstreamSup);
+        _ ->
+            {error, not_found}
+    end;
 stop_downstream(Shard, Upstream) ->
     case mria_rlog_replica:where(Shard, Upstream) of
         {ok, Pid} ->

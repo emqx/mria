@@ -21,7 +21,7 @@
 -behaviour(gen_statem).
 
 %% API:
--export([start_link/3, where/2, ls/1, clean_merge_table/2]).
+-export([start_link/3, where/2, ls/1, clean_merge_table/2, perform_autoclean/2]).
 
 %% gen_statem callbacks:
 -export([init/1, terminate/3, code_change/4, callback_mode/0, handle_event/4, format_status/1]).
@@ -53,6 +53,7 @@
 
 %% Timeouts:
 -define(reconnect, reconnect).
+-define(bootstrap_failed, bootstrap_failed).
 
 -record(d,
         { shard                        :: mria_rlog:shard()
@@ -66,6 +67,7 @@
         , replayq                      :: replayq:q() | undefined
         , importer_worker              :: pid() | undefined
         , importer_ref = false         :: false | reference()
+        , bootstrap_client             :: pid() | undefined
         }).
 
 -type data() :: #d{}.
@@ -108,6 +110,14 @@ clean_merge_table(Table, Node) ->
     _ = ets:select_delete(Table, MS),
     ok.
 
+%% @doc Delete the upstream's records from the tables with `auto_clean' option
+-spec perform_autoclean(mria_rlog:shard(), node()) -> ok.
+perform_autoclean(Shard, Upstream) ->
+    [clean_merge_table(Table, Upstream)
+     || Table <- mria_schema:tables_of_shard(Shard),
+        mria_schema:get_merged_table_auto_clean(Table)],
+    ok.
+
 %%================================================================================
 %% gen_statem callbacks
 %%================================================================================
@@ -147,7 +157,7 @@ handle_event(info, Ack = #imported{}, State, D) ->
 %% Events specific to `disconnected' state:
 handle_event(enter, OldState, ?disconnected, D) ->
     handle_state_trans(OldState, ?disconnected, D),
-    initiate_reconnect(D);
+    initiate_reconnect(OldState, D);
 handle_event(state_timeout, ?reconnect, ?disconnected, D) ->
     handle_reconnect(D);
 %% Events specific to `bootstrap' state:
@@ -156,6 +166,10 @@ handle_event(enter, OldState, ?bootstrap, D) ->
     initiate_bootstrap(D);
 handle_event(info, #bootstrap_complete{checkpoint = Checkpoint}, ?bootstrap, D) ->
     handle_bootstrap_complete(Checkpoint, D);
+handle_event(state_timeout, {?bootstrap_failed, Reason}, ?bootstrap, D) ->
+    handle_bootstrap_failed(Reason, D);
+handle_event(info, {'EXIT', Client, Reason}, ?bootstrap, D = #d{bootstrap_client = Client}) ->
+    handle_bootstrap_failed(Reason, D);
 %% Events specific to `local_replay' state:
 handle_event(enter, OldState, ?local_replay, D) ->
     handle_state_trans(OldState, ?local_replay, D),
@@ -281,7 +295,6 @@ initiate_bootstrap(D) ->
       , is_merge_shard   = IsMerge
       } = D,
     IsMerge orelse mria_status:notify_rpc_target_up(Shard, Remote),
-    _Pid = mria_shard_downstream_sup:start_bootstrap_client(ParentSup, Shard, Remote, self()),
     ReplayqMemOnly = application:get_env(mria, rlog_replayq_mem_only, true),
     ReplayqBaseDir = application:get_env(mria, rlog_replayq_dir, "/tmp/rlog"),
     ReplayqExtraOpts = application:get_env(mria, rlog_replayq_options, #{}),
@@ -290,19 +303,46 @@ initiate_bootstrap(D) ->
                       , sizer    => fun(_) -> 1 end
                       , dir      => filename:join(ReplayqBaseDir, atom_to_list(Shard))
                       }),
-    {keep_state, D#d{replayq = Q}}.
+    case mria_shard_downstream_sup:start_bootstrap_client(ParentSup, Shard, Remote, self()) of
+        {ok, Client} ->
+            %% If the client dies, the replica must retry the bootstrap:
+            link(Client),
+            {keep_state, D#d{replayq = Q, bootstrap_client = Client}};
+        {error, Reason} ->
+            %% State enter callback cannot change the state:
+            {keep_state, D#d{replayq = Q}, [{state_timeout, 0, {?bootstrap_failed, Reason}}]}
+    end.
+
+%% @private Bootstrap client died or failed to start. Drop the
+%% connection to the upstream together with the buffered transactions,
+%% and start over.
+-spec handle_bootstrap_failed(term(), data()) -> fsm_result().
+handle_bootstrap_failed(Reason, D = #d{shard = Shard, agent = Agent, is_merge_shard = IsMerge}) ->
+    ?tp(warning, rlog_replica_bootstrap_failed,
+        #{ shard    => Shard
+         , upstream => D#d.remote_core_node
+         , reason   => Reason
+         }),
+    IsMerge orelse mria_status:notify_rpc_target_down(Shard),
+    %% The agent is alive, and the replica is going to get a new one.
+    %% Stop the old one, otherwise it keeps sending transactions:
+    unlink_flush(Agent),
+    exit(Agent, shutdown),
+    {next_state, ?disconnected, D}.
 
 -spec initiate_local_replay(data()) -> fsm_result().
 initiate_local_replay(D) ->
     async_replay(?local_replay, D).
 
 -spec handle_bootstrap_complete(mria_rlog_server:checkpoint(), data()) -> fsm_result().
-handle_bootstrap_complete(Checkpoint, D) ->
+handle_bootstrap_complete(Checkpoint, D = #d{bootstrap_client = Client}) ->
     ?tp(info, "Bootstrap of the shard is complete",
         #{ checkpoint => Checkpoint
          , shard      => D#d.shard
          }),
-    {next_state, ?local_replay, D#d{ checkpoint = Checkpoint
+    unlink_flush(Client),
+    {next_state, ?local_replay, D#d{ checkpoint       = Checkpoint
+                                   , bootstrap_client = undefined
                                    }}.
 
 -spec handle_agent_down(state(), term(), data()) -> fsm_result().
@@ -370,20 +410,26 @@ handle_importer_ack(State, Ack, Data) ->
                           }),
     error(internal_bootstrap_error).
 
--spec initiate_reconnect(data()) -> fsm_result().
-initiate_reconnect(#d{ shard = Shard
-                     , parent_sup = SupPid
-                     , importer_ref = Ref
-                     , is_merge_shard = IsMerge
-                     , upstream = Upstream
-                     } = D0) ->
+-spec initiate_reconnect(state(), data()) -> fsm_result().
+initiate_reconnect(OldState, D0) ->
+    #d{ shard = Shard
+      , parent_sup = SupPid
+      , importer_worker = Importer
+      , importer_ref = Ref
+      , is_merge_shard = IsMerge
+      , upstream = Upstream
+      } = D0,
     IsMerge orelse mria_status:notify_shard_down(Shard),
     %% IMPORTANT: mria:sync_transaction/4,3,2 relies on the fact that
     %% importer_worker is restarted whenever something goes wrong,
     %% e.g, when an agent on a core node is down and mria_rlog_replica reconnects.
     %% If this behavior is ever changed, mria:sync_transaction/4,3,2 implementation
     %% needs to be updated accordingly (this is also covered by a test case).
-    mria_shard_downstream_sup:stop_importer_worker(SupPid),
+    %%
+    %% Don't call the supervisor when there is no worker to stop: if it
+    %% is shutting down, the bootstrap client dies first, which leads
+    %% here, while the supervisor is already waiting for this process.
+    is_pid(Importer) andalso mria_shard_downstream_sup:stop_importer_worker(SupPid),
     IsMerge andalso perform_autoclean(Shard, Upstream),
     flush_importer_acks(Ref),
     D1 = close_replayq(D0),
@@ -392,8 +438,13 @@ initiate_reconnect(#d{ shard = Shard
             , next_batch_seqno = 0
             , importer_worker  = undefined
             , importer_ref     = false
+            , bootstrap_client = undefined
             },
-    {keep_state, D, [{state_timeout, 0, ?reconnect}]}.
+    Timeout = case OldState of
+                  ?bootstrap -> reconnect_interval(); % Don't retry failed bootstrap in a busy loop
+                  _          -> 0
+              end,
+    {keep_state, D, [{state_timeout, Timeout, ?reconnect}]}.
 
 %% @private Try connecting to a core node
 -spec handle_reconnect(data()) -> fsm_result().
@@ -425,9 +476,12 @@ handle_reconnect(D0 = #d{shard = Shard, checkpoint = Checkpoint, parent_sup = Pa
             ?tp(debug, "Replicant couldn't connect to the upstream node",
                 #{ reason => Err
                  }),
-            ReconnectTimeout = application:get_env(mria, rlog_replica_reconnect_interval, 5000),
-            {keep_state_and_data, [{state_timeout, ReconnectTimeout, ?reconnect}]}
+            {keep_state_and_data, [{state_timeout, reconnect_interval(), ?reconnect}]}
     end.
+
+-spec reconnect_interval() -> non_neg_integer().
+reconnect_interval() ->
+    application:get_env(mria, rlog_replica_reconnect_interval, 5000).
 
 -spec try_connect(mria_rlog:shard(), upstream(), mria_rlog_server:checkpoint()) ->
                 { ok
@@ -567,17 +621,20 @@ ensure_importer_worker(D = #d{shard = Shard, parent_sup = Parent, next_batch_seq
     Pid = mria_shard_downstream_sup:start_importer_worker(Parent, Shard, Upstream, IsMerge, SeqNo),
     D#d{importer_worker = Pid}.
 
+%% @private Unlink from the process and drop its exit message, if any
+-spec unlink_flush(pid()) -> ok.
+unlink_flush(Pid) ->
+    unlink(Pid),
+    receive
+        {'EXIT', Pid, _} -> ok
+    after 0 -> ok
+    end.
+
 flush_importer_acks(Ref) ->
     receive
         #imported{ref = Ref} -> ok
     after 0 -> ok
     end.
-
-perform_autoclean(Shard, Upstream) ->
-    [clean_merge_table(Table, Upstream)
-     || Table <- mria_schema:tables_of_shard(Shard),
-        mria_schema:get_merged_table_auto_clean(Table)],
-    ok.
 
 -spec broadcast_status_event(mria_rlog:shard(), state()) -> ok.
 broadcast_status_event(Shard, Status) ->
